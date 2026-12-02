@@ -24,7 +24,7 @@
     <!-- Match the Data assembly EF patch when ServiceDefaults still supplies an older transitive reference. -->
     <PackageReference Include="Microsoft.EntityFrameworkCore" Version="10.0.15" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.15" />
-    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.14" />
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.15" />
     <ProjectReference Include="..\Legacy.Maliev.CatalogService.Application\Legacy.Maliev.CatalogService.Application.csproj" />
     <ProjectReference Include="..\Legacy.Maliev.CatalogService.Data\Legacy.Maliev.CatalogService.Data.csproj" />
   </ItemGroup>
