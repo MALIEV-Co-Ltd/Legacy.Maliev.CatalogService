@@ -3,7 +3,7 @@
 [![PR validation](https://github.com/MALIEV-Co-Ltd/Legacy.Maliev.CatalogService/actions/workflows/pr-validation.yml/badge.svg)](https://github.com/MALIEV-Co-Ltd/Legacy.Maliev.CatalogService/actions/workflows/pr-validation.yml)
 [![Main CI](https://github.com/MALIEV-Co-Ltd/Legacy.Maliev.CatalogService/actions/workflows/ci-main.yml/badge.svg)](https://github.com/MALIEV-Co-Ltd/Legacy.Maliev.CatalogService/actions/workflows/ci-main.yml)
 
-Temporary .NET 10 compatibility service extracted from the legacy Country,
+Temporary .NET 11 compatibility service extracted from the legacy Country,
 Currency, and Material services in `maliev-web`. It consolidates their public API
 surface while preserving the independently migrated integer-key PostgreSQL databases
 and PascalCase JSON contracts as the new `Maliev.CatalogService` is developed independently.
@@ -58,6 +58,8 @@ Deployment is intentionally validation-only until a dedicated
 not be overwritten by this legacy compatibility service.
 
 ## Validate
+
+Install the .NET 11 SDK before running these commands.
 
 ```powershell
 dotnet restore
