@@ -44,6 +44,7 @@ jobs:
         uses: MALIEV-Co-Ltd/Legacy.Maliev.Workflows/actions/dotnet-validate@e3a6093324a24968876782153286f52db8b29fd8
         with:
           solution: Legacy.Maliev.CatalogService.Tests/Legacy.Maliev.CatalogService.Tests.csproj
+          dotnet-version: '11.0.101'
           use-local-maliev-dependencies: 'true'
       - name: Verify all 10 query cases and raw evidence
         run: python3 -B scripts/verify-material-query.py query-results

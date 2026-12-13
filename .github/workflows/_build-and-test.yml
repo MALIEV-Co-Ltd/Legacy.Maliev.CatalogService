@@ -39,6 +39,7 @@ jobs:
         uses: MALIEV-Co-Ltd/Legacy.Maliev.Workflows/actions/dotnet-validate@e3a6093324a24968876782153286f52db8b29fd8
         with:
           solution: Legacy.Maliev.CatalogService.slnx
+          dotnet-version: '11.0.101'
           use-local-maliev-dependencies: 'true'
       - name: Gate owned production coverage
         run: python3 -B scripts/verify-runner-coverage.py runner-results
