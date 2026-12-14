@@ -1,0 +1,93 @@
+name: Catalog exact isolated .NET 11 startup
+'on':
+  push:
+    branches: [codex/no-publish-catalog137-startup-20261214]
+    paths: [.github/workflows/catalog137-isolated-startup.yml]
+permissions:
+  contents: read
+jobs:
+  startup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out reviewed Catalog candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 13720d7af112203293c52f37f001733f9b99e0a2
+          persist-credentials: false
+      - name: Check out reviewed ServiceDefaults
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: MALIEV-Co-Ltd/Legacy.Maliev.ServiceDefaults
+          ref: f938b4b6cb9976ea94fb190f753f77dc84948b56
+          path: .dependencies/Legacy.Maliev.ServiceDefaults
+          persist-credentials: false
+      - name: Check out reviewed compatibility contracts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: MALIEV-Co-Ltd/Legacy.Maliev.CompatibilityContracts
+          ref: 78e48ffc4ee000df0510cba5e7c7a3c4c4d539d7
+          path: .dependencies/Legacy.Maliev.CompatibilityContracts
+          persist-credentials: false
+      - name: Build exact image locally and verify isolated readiness
+        run: |
+          set -Eeuo pipefail
+          head=13720d7af112203293c52f37f001733f9b99e0a2
+          test "$(git rev-parse HEAD)" = "$head"
+          test "$(git -C .dependencies/Legacy.Maliev.ServiceDefaults rev-parse HEAD)" = f938b4b6cb9976ea94fb190f753f77dc84948b56
+          test "$(git -C .dependencies/Legacy.Maliev.CompatibilityContracts rev-parse HEAD)" = 78e48ffc4ee000df0510cba5e7c7a3c4c4d539d7
+          for repo in . .dependencies/Legacy.Maliev.ServiceDefaults .dependencies/Legacy.Maliev.CompatibilityContracts; do
+            test -z "$(git -C "$repo" status --porcelain --untracked-files=no)"
+          done
+          name="tcqa-catalog-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          temp="$(mktemp -d "$RUNNER_TEMP/catalog-startup.XXXXXXXX")"
+          cid=''
+          cleanup() {
+            rc=$?
+            if [[ "$cid" =~ ^[a-f0-9]{64}$ ]]; then docker rm -f "$cid" >/dev/null || rc=1; fi
+            rm -f -- "$temp/synthetic.env" "$temp/probe" "$temp/iid" "$temp/inspect.json"
+            rmdir -- "$temp" || rc=1
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          docker build --iidfile "$temp/iid" --label "org.opencontainers.image.revision=$head" -f Legacy.Maliev.CatalogService.Api/Dockerfile .
+          image="$(cat "$temp/iid")"
+          [[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]]
+          pub="$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null | openssl pkey -pubout 2>/dev/null | base64 -w0)"
+          test -n "$pub"
+          umask 077
+          {
+            printf '%s\n' 'ASPNETCORE_ENVIRONMENT=Production' 'Cache__RedisEnabled=false' 'Creden__Enabled=false' 'InstantQuotationCatalog__ReconciliationEnabled=false' 'Jwt__Issuer=https://issuer.invalid' 'Jwt__Audience=catalog-startup-fixture'
+            printf 'Jwt__PublicKey=%s\n' "$pub"
+            for key in CatalogDbContext CountryDbContext CurrencyDbContext; do
+              printf 'ConnectionStrings__%s=Host=127.0.0.1;Port=1;Database=fixture;Username=fixture\n' "$key"
+            done
+          } > "$temp/synthetic.env"
+          cid="$(docker run -d --pull never --name "$name" --network none --env-file "$temp/synthetic.env" "$image")"
+          [[ "$cid" =~ ^[a-f0-9]{64}$ ]]
+          docker inspect "$cid" > "$temp/inspect.json"
+          python3 - "$temp/inspect.json" "$image" "$name" "$head" <<'PY'
+          import json,sys
+          path,image,name,head=sys.argv[1:]
+          item,=json.load(open(path))
+          h=item["HostConfig"]
+          assert item["Image"]==image and item["Name"]=="/"+name
+          assert item["Config"]["Labels"]["org.opencontainers.image.revision"]==head
+          assert h["NetworkMode"]=="none" and not h["PortBindings"] and not item["Mounts"] and not h["Privileged"]
+          PY
+          uid="$(docker exec "$cid" id -u)"
+          test "$uid" -gt 0
+          docker exec "$cid" dotnet --list-runtimes | grep -q '^Microsoft.AspNetCore.App 11\.'
+          for _ in {1..24}; do
+            if timeout 3s docker exec "$cid" bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080; printf "GET /catalog/liveness HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3; cat <&3' > "$temp/probe" 2>/dev/null \
+              && grep -Eq '^HTTP/1\.[01] 200' "$temp/probe" && tr -d '\r' < "$temp/probe" | grep -Fxq Healthy; then
+              printf 'Catalog liveness Healthy (nonroot UID %s, ASP.NET 11, isolated network, source %s, image %s)\n' "$uid" "$head" "$image"
+              exit 0
+            fi
+            sleep 1
+          done
+          printf '%s\n' 'Exact isolated Catalog instance did not prove liveness; logs not printed.'
+          exit 1
