@@ -1,0 +1,83 @@
+name: Catalog container build
+
+on:
+  pull_request:
+    branches: [main, develop, staging]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: catalog-container-build-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  container-build:
+    name: Catalog Docker build / ${{ matrix.route }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - route: current-publish-pin
+            service_defaults: 7edcd961024868513fd5f373cab3dcb261197f77
+          - route: hosted-validation-pin
+            service_defaults: f938b4b6cb9976ea94fb190f753f77dc84948b56
+    env:
+      HOSTED_DEFAULTS_REF: f938b4b6cb9976ea94fb190f753f77dc84948b56
+      PUBLISH_DEFAULTS_REF: 7edcd961024868513fd5f373cab3dcb261197f77
+      CONTRACTS_REF: 78e48ffc4ee000df0510cba5e7c7a3c4c4d539d7
+      DEFAULTS_REF: ${{ matrix.service_defaults }}
+      ROUTE: ${{ matrix.route }}
+      SOURCE_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Check out exact PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify immutable dependency pins against governed workflows
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          for pin in "$PUBLISH_DEFAULTS_REF" "$HOSTED_DEFAULTS_REF" "$DEFAULTS_REF" "$CONTRACTS_REF"; do
+            [[ "$pin" =~ ^[0-9a-f]{40}$ ]]
+          done
+          grep -Fqx "      legacy-service-defaults-ref: $PUBLISH_DEFAULTS_REF" .github/workflows/publish-image.yml
+          grep -Fqx "      compatibility-contracts-ref: $CONTRACTS_REF" .github/workflows/publish-image.yml
+          grep -Fqx "          ref: $HOSTED_DEFAULTS_REF" .github/workflows/_build-and-test.yml
+          grep -Fqx "          ref: $CONTRACTS_REF" .github/workflows/_build-and-test.yml
+          case "$ROUTE" in
+            current-publish-pin) test "$DEFAULTS_REF" = "$PUBLISH_DEFAULTS_REF" ;;
+            hosted-validation-pin) test "$DEFAULTS_REF" = "$HOSTED_DEFAULTS_REF" ;;
+            *) exit 1 ;;
+          esac
+      - name: Check out exact ServiceDefaults source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: MALIEV-Co-Ltd/Legacy.Maliev.ServiceDefaults
+          ref: ${{ matrix.service_defaults }}
+          path: .dependencies/Legacy.Maliev.ServiceDefaults
+          persist-credentials: false
+      - name: Check out exact CompatibilityContracts source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: MALIEV-Co-Ltd/Legacy.Maliev.CompatibilityContracts
+          ref: ${{ env.CONTRACTS_REF }}
+          path: .dependencies/Legacy.Maliev.CompatibilityContracts
+          persist-credentials: false
+      - name: Build actual Dockerfile and inspect .NET runtime without publication
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C .dependencies/Legacy.Maliev.ServiceDefaults rev-parse HEAD)" = "$DEFAULTS_REF"
+          test "$(git -C .dependencies/Legacy.Maliev.CompatibilityContracts rev-parse HEAD)" = "$CONTRACTS_REF"
+          image="catalog-ab:$ROUTE-$SOURCE_HEAD"
+          trap 'docker image rm "$image" >/dev/null 2>&1 || true' EXIT
+          docker build --pull --file Legacy.Maliev.CatalogService.Api/Dockerfile --tag "$image" .
+          runtimes="$(docker run --rm --network none --cap-drop ALL \
+            --security-opt no-new-privileges --entrypoint dotnet "$image" --list-runtimes)"
+          grep -Eq '^Microsoft\.AspNetCore\.App 11\.' <<< "$runtimes"
+          docker image inspect --format 'Built image: {{.Id}}; configured user: {{.Config.User}}' "$image"
