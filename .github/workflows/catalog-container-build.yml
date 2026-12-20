@@ -26,6 +26,10 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+          fetch-depth: 2
+      - name: Verify validation-only successor
+        shell: bash
+        run: python3 tools/catalog-smoke-fixture/source_admission.py "$SOURCE_HEAD"
       - name: Verify immutable dependency pins against governed workflows
         shell: bash
         run: |
@@ -52,6 +56,10 @@ jobs:
           ref: ${{ env.CONTRACTS_REF }}
           path: .dependencies/Legacy.Maliev.CompatibilityContracts
           persist-credentials: false
+      - name: Set up the Catalog SDK for the disposable fixture
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          dotnet-version: '11.0.101'
       - name: Build actual Dockerfile and inspect .NET runtime without publication
         shell: bash
         run: |
@@ -65,3 +73,12 @@ jobs:
             --security-opt no-new-privileges --entrypoint dotnet "$image" --list-runtimes)"
           grep -Eq '^Microsoft\.AspNetCore\.App 11\.' <<< "$runtimes"
           docker image inspect --format 'Built image: {{.Id}}; configured user: {{.Config.User}}' "$image"
+          fixture_dir="$(mktemp -d)"
+          chmod 0755 "$fixture_dir"
+          trap 'rm -rf -- "$fixture_dir"; docker image rm "$image" >/dev/null 2>&1 || true' EXIT
+          test "$(dotnet --version)" = 11.0.101
+          dotnet publish tools/catalog-smoke-fixture/CatalogSmokeFixture.csproj \
+            --configuration Release --output "$fixture_dir" --self-contained false \
+            -p:UseAppHost=false -p:MalievWorkspaceRoot="$PWD/.dependencies"
+          id="$(docker image inspect --format '{{.Id}}' "$image")"
+          bash tools/catalog-smoke-fixture/run_container_pair.sh "$id" "$fixture_dir/CatalogSmokeFixture.dll"
