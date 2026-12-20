@@ -4,7 +4,12 @@ set -euo pipefail
 umask 077
 image=${1:?runner-local image ID required}
 fixture=${2:?absolute path to runner-built fixture framework-dependent DLL required}
-[[ "${GITHUB_EVENT_NAME:-}" == pull_request && "${CI:-}" == true ]]
+[[ "${CI:-}" == true ]]
+case "${GITHUB_EVENT_NAME:-}" in
+ pull_request) ;;
+ push) [[ "${GITHUB_REF:-}" == refs/heads/main && "${GITHUB_SHA:-}" == "${SOURCE_HEAD:-}" ]] ;;
+ *) printf 'Unsupported Catalog CI event\n' >&2; exit 1 ;;
+esac
 [[ "${SOURCE_HEAD:-}" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$SOURCE_HEAD" ]]
 [[ "$image" =~ ^sha256:[0-9a-f]{64}$ && "$fixture" == /* && -f "$fixture" ]]
 [[ "$(docker image inspect --format '{{.Id}}' "$image")" == "$image" ]]

@@ -3,12 +3,14 @@ name: Catalog container build
 on:
   pull_request:
     branches: [main, develop, staging]
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: catalog-container-build-${{ github.event.pull_request.number }}
+  group: catalog-container-build-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -19,15 +21,14 @@ jobs:
     env:
       CONTRACTS_REF: 78e48ffc4ee000df0510cba5e7c7a3c4c4d539d7
       DEFAULTS_REF: f938b4b6cb9976ea94fb190f753f77dc84948b56
-      SOURCE_HEAD: ${{ github.event.pull_request.head.sha }}
+      SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
-      - name: Check out exact PR head
+      - name: Check out exact event source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          fetch-depth: 4
-      - name: Verify validation-only successor
+      - name: Verify checked-out source and validation harness
         shell: bash
         run: python3 tools/catalog-smoke-fixture/source_admission.py "$SOURCE_HEAD"
       - name: Verify immutable dependency pins against governed workflows
