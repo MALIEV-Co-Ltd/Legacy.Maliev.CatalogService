@@ -41,7 +41,7 @@ POSTGRES_DB=catalog_smoke
 POSTGRES_USER=catalog_smoke_admin
 POSTGRES_PASSWORD=$admin_pw
 EOF
-conn="Host=catalog-db;Port=5432;Database=catalog_smoke;Username=catalog_smoke_reader;Password=$reader_pw;Pooling=false"
+conn="Host=catalog-db;Port=5432;Database=catalog_smoke;Username=catalog_smoke_reader;Pooling=false"
 cat >"$jobdir/api.env" <<EOF
 ASPNETCORE_ENVIRONMENT=Production
 DOTNET_ENVIRONMENT=Production
@@ -72,10 +72,10 @@ run_case() {
  [[ "$ready" == 1 ]]
  # The seed executable runs in its own container with only the isolated DB network.
  # The server image does not contain the fixture; the bind is read-only.
- CATALOG_SMOKE_ADMIN_CONNECTION="Host=catalog-db;Port=5432;Database=catalog_smoke;Username=catalog_smoke_admin;Password=$admin_pw;Pooling=false" \
+ PGPASSWORD="$admin_pw" CATALOG_SMOKE_ADMIN_CONNECTION="Host=catalog-db;Port=5432;Database=catalog_smoke;Username=catalog_smoke_admin;Pooling=false" \
  docker run --rm --network "$net" --cap-drop ALL --security-opt no-new-privileges \
    --mount "type=bind,src=$(dirname "$fixture"),dst=/fixture,readonly" \
-   --env CATALOG_SMOKE_ADMIN_CONNECTION --entrypoint dotnet "$image" \
+   --env CATALOG_SMOKE_ADMIN_CONNECTION --env PGPASSWORD --entrypoint dotnet "$image" \
    "/fixture/$(basename "$fixture")" "$case" >"$jobdir/$case.seed" 2>&1
  docker exec -i -e CATALOG_SMOKE_READER_PASSWORD "$db" \
    psql -XqAt -U catalog_smoke_admin -d catalog_smoke -v ON_ERROR_STOP=1 \
@@ -87,8 +87,8 @@ run_case() {
  pg_reader <"$script/verify_reader.sql" >"$jobdir/$case.reader-verify" 2>&1
  pg_reader <"$script/capture_fixture.sql" >"$jobdir/$case.before" 2>"$jobdir/$case.before.error"
  # No port publication, no command or entrypoint overrides. Start the exact Dockerfile image.
- docker create --name "$api" --network "$net" --cap-drop ALL --security-opt no-new-privileges \
-   --env-file "$jobdir/api.env" "$image" >"$jobdir/$case.api"
+ PGPASSWORD="$reader_pw" docker create --name "$api" --network "$net" --cap-drop ALL --security-opt no-new-privileges \
+   --env-file "$jobdir/api.env" --env PGPASSWORD "$image" >"$jobdir/$case.api"
  [[ "$(docker inspect --format '{{.Image}}' "$api")" == "$image" ]]
  docker start "$api" >/dev/null
  if [[ "$case" == healthy ]]; then
