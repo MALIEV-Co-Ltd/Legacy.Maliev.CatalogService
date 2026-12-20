@@ -26,7 +26,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 4
       - name: Verify validation-only successor
         shell: bash
         run: python3 tools/catalog-smoke-fixture/source_admission.py "$SOURCE_HEAD"

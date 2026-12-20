@@ -70,6 +70,14 @@ run_case() {
    sleep 1
  done
  [[ "$ready" == 1 ]]
+ # Import exactly the pre-start synthetic baseline, on an independent database server.
+ # The dump is neither logged nor uploaded; pg_dump/pg_restore use the same pinned local Postgres image.
+ if [[ "$case" == drift ]]; then
+   [[ -s "$jobdir/fixture.dump" ]]
+   docker exec -i "$db" pg_restore -U catalog_smoke_admin -d catalog_smoke \
+     --no-owner --no-privileges --single-transaction --exit-on-error \
+     <"$jobdir/fixture.dump" >"$jobdir/$case.restore" 2>&1
+ fi
  # The seed executable runs in its own container with only the isolated DB network.
  # The server image does not contain the fixture; the bind is read-only.
  PGPASSWORD="$admin_pw" CATALOG_SMOKE_ADMIN_CONNECTION="Host=catalog-db;Port=5432;Database=catalog_smoke;Username=catalog_smoke_admin;Pooling=false" \
@@ -77,6 +85,11 @@ run_case() {
    --mount "type=bind,src=$(dirname "$fixture"),dst=/fixture,readonly" \
    --env CATALOG_SMOKE_ADMIN_CONNECTION --env PGPASSWORD --entrypoint dotnet "$image" \
    "/fixture/$(basename "$fixture")" "$case" >"$jobdir/$case.seed" 2>&1
+ if [[ "$case" == healthy ]]; then
+   docker exec "$db" pg_dump -U catalog_smoke_admin -d catalog_smoke \
+     --format=custom --no-owner --no-privileges >"$jobdir/fixture.dump" 2>"$jobdir/$case.dump-error"
+   [[ -s "$jobdir/fixture.dump" ]]
+ fi
  docker exec -i -e CATALOG_SMOKE_READER_PASSWORD "$db" \
    psql -XqAt -U catalog_smoke_admin -d catalog_smoke -v ON_ERROR_STOP=1 \
    <"$script/setup_reader.sql" >"$jobdir/$case.reader-setup" 2>&1
@@ -116,6 +129,7 @@ if observe(1, (p/"drift.stdout").read_text(), (p/"drift.stderr").read_text(),
 PY
  fi
  pg_reader <"$script/capture_fixture.sql" >"$jobdir/$case.after" 2>"$jobdir/$case.after.error"
+ printf "Catalog %s startup gates reached fixture comparison\n" "$case"
 }
 run_case healthy
 run_case drift

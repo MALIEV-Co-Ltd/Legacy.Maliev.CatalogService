@@ -16,6 +16,20 @@ if (!string.Equals(cs.Host, "catalog-db", StringComparison.Ordinal)
     || cs.Port != 5432 || cs.Pooling)
     throw new InvalidOperationException("Wrong disposable fixture destination");
 await using var context = new CatalogDbContext(new DbContextOptionsBuilder<CatalogDbContext>().UseNpgsql(cs.ConnectionString).Options);
+if (args[0] == "drift")
+{
+    if (!(await context.Database.GetAppliedMigrationsAsync()).Any())
+        throw new InvalidOperationException("Restore the prepared catalog before applying drift");
+    var materialId = await context.Materials.Where(row => row.Name == "PLA").Select(row => row.Id).SingleAsync();
+    var colorId = await context.Colors.Where(row => row.Name == "White").Select(row => row.Id).SingleAsync();
+    var control = await context.MaterialHasColors.SingleAsync(row =>
+        row.MaterialId == materialId && row.ColorId == colorId);
+    context.MaterialHasColors.Remove(control);
+    if (await context.SaveChangesAsync() != 1)
+        throw new InvalidOperationException("Expected exactly one negative-control mutation");
+    Console.WriteLine("Applied exactly one disposable Catalog drift row");
+    return;
+}
 if (await context.Database.GetAppliedMigrationsAsync() is { } existing && existing.Any())
     throw new InvalidOperationException("Fresh disposable fixture required");
 await context.Database.MigrateAsync();
@@ -67,12 +81,4 @@ foreach (var row in definitions)
 }
 context.MaterialHasSuppliers.Add(new MaterialHasSupplier { MaterialId = historical.Id, SupplierId = 73 });
 await context.SaveChangesAsync();
-if (args[0] == "drift")
-{
-    var control = await context.MaterialHasColors.SingleAsync(row =>
-        row.MaterialId == materials["PLA"].Id && row.ColorId == colors["White"].Id);
-    context.MaterialHasColors.Remove(control);
-    if (await context.SaveChangesAsync() != 1)
-        throw new InvalidOperationException("Expected exactly one negative-control mutation");
-}
 Console.WriteLine("Disposable Catalog fixture prepared: " + args[0]);

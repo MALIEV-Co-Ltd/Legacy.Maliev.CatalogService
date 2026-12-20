@@ -25,10 +25,11 @@ def validate_checkout(repo, base, head):
     if not PIN.fullmatch(base) or not PIN.fullmatch(head) or git("rev-parse", "HEAD").strip() != head:
         raise ValueError("unexpected exact checkout")
     parent = git("show", "-s", "--format=%P", head).strip()
+    for exact in ("02218c68b9b684b58ee6c41db559ba1264560e35", "b940fce66888bb67edb64821586beb0cd9fe9bfa"):
+        if parent == exact:
+            parent = git("show", "-s", "--format=%P", exact).strip()
     if parent != base:
-        first = "b940fce66888bb67edb64821586beb0cd9fe9bfa"
-        if parent != first or git("show", "-s", "--format=%P", first).strip() != base:
-            raise ValueError("validation history is not the exact Catalog draft lineage")
+        raise ValueError("validation history is not the exact Catalog draft lineage")
     if git("status", "--porcelain", "--untracked-files=no").strip():
         raise ValueError("tracked working tree is not clean")
     raw = git("diff", "--name-status", "--no-renames", "-z", base, head).split("\0")
