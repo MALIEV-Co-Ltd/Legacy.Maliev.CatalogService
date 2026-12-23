@@ -1,0 +1,85 @@
+name: Catalog container build
+
+on:
+  pull_request:
+    branches: [main, develop, staging]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: catalog-container-build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  container-build:
+    name: Catalog Docker build / aligned publish pin
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CONTRACTS_REF: 78e48ffc4ee000df0510cba5e7c7a3c4c4d539d7
+      DEFAULTS_REF: f938b4b6cb9976ea94fb190f753f77dc84948b56
+      SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - name: Check out exact event source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify checked-out source and validation harness
+        shell: bash
+        run: python3 tools/catalog-smoke-fixture/source_admission.py "$SOURCE_HEAD"
+      - name: Verify immutable dependency pins against governed workflows
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          for pin in "$DEFAULTS_REF" "$CONTRACTS_REF"; do
+            [[ "$pin" =~ ^[0-9a-f]{40}$ ]]
+          done
+          grep -Fqx "      legacy-service-defaults-ref: $DEFAULTS_REF" .github/workflows/publish-image.yml
+          grep -Fqx "      compatibility-contracts-ref: $CONTRACTS_REF" .github/workflows/publish-image.yml
+          grep -Fqx "          ref: $DEFAULTS_REF" .github/workflows/_build-and-test.yml
+          grep -Fqx "          ref: $CONTRACTS_REF" .github/workflows/_build-and-test.yml
+      - name: Check out exact ServiceDefaults source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: MALIEV-Co-Ltd/Legacy.Maliev.ServiceDefaults
+          ref: ${{ env.DEFAULTS_REF }}
+          path: .dependencies/Legacy.Maliev.ServiceDefaults
+          persist-credentials: false
+      - name: Check out exact CompatibilityContracts source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: MALIEV-Co-Ltd/Legacy.Maliev.CompatibilityContracts
+          ref: ${{ env.CONTRACTS_REF }}
+          path: .dependencies/Legacy.Maliev.CompatibilityContracts
+          persist-credentials: false
+      - name: Set up the Catalog SDK for the disposable fixture
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          dotnet-version: '11.0.101'
+      - name: Build actual Dockerfile and inspect .NET runtime without publication
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C .dependencies/Legacy.Maliev.ServiceDefaults rev-parse HEAD)" = "$DEFAULTS_REF"
+          test "$(git -C .dependencies/Legacy.Maliev.CompatibilityContracts rev-parse HEAD)" = "$CONTRACTS_REF"
+          image="catalog-ab:$SOURCE_HEAD"
+          trap 'docker image rm "$image" >/dev/null 2>&1 || true' EXIT
+          docker build --pull --file Legacy.Maliev.CatalogService.Api/Dockerfile --tag "$image" .
+          runtimes="$(docker run --rm --network none --cap-drop ALL \
+            --security-opt no-new-privileges --entrypoint dotnet "$image" --list-runtimes)"
+          grep -Eq '^Microsoft\.AspNetCore\.App 11\.' <<< "$runtimes"
+          docker image inspect --format 'Built image: {{.Id}}; configured user: {{.Config.User}}' "$image"
+          fixture_dir="$(mktemp -d)"
+          chmod 0755 "$fixture_dir"
+          trap 'rm -rf -- "$fixture_dir"; docker image rm "$image" >/dev/null 2>&1 || true' EXIT
+          test "$(dotnet --version)" = 11.0.101
+          dotnet publish tools/catalog-smoke-fixture/CatalogSmokeFixture.csproj \
+            --configuration Release --output "$fixture_dir" --self-contained false \
+            -p:UseAppHost=false -p:MalievWorkspaceRoot="$PWD/.dependencies"
+          id="$(docker image inspect --format '{{.Id}}' "$image")"
+          bash tools/catalog-smoke-fixture/run_container_pair.sh "$id" "$fixture_dir/CatalogSmokeFixture.dll"

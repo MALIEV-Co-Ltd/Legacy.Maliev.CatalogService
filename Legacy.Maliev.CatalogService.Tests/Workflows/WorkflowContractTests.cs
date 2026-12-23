@@ -25,6 +25,8 @@ public sealed class WorkflowContractTests
     {
         BuildAndTest_RejectsPreviousUploadArtifactPin();
         WorkflowContractValidator.Validate(Workflow);
+        AssertMutationRejected("          dotnet-version: '11.0.101'\n", "");
+        AssertMutationRejected("dotnet-version: '11.0.101'", "dotnet-version: '11.0.x'");
         AssertMutationRejected("      CATALOG_SOURCE_DIAGNOSTIC_OUTPUT_DIRECTORY: ${{ github.workspace }}/runner-results/country-health-diagnostics\n", "");
         AssertMutationRejected("      - name: Verify full 3788 executions and original Country/health diagnostic exports\n        run: python3 -B scripts/verify-country-health-diagnostics.py runner-results --full --exports\n", "");
     }
@@ -41,8 +43,8 @@ public sealed class WorkflowContractTests
     public void BuildAndTest_RejectsCommentedDependencySha()
     {
         AssertMutationRejected(
-            "ref: 7edcd961024868513fd5f373cab3dcb261197f77",
-            "ref: main # 7edcd961024868513fd5f373cab3dcb261197f77");
+            "ref: f938b4b6cb9976ea94fb190f753f77dc84948b56",
+            "ref: main # f938b4b6cb9976ea94fb190f753f77dc84948b56");
     }
 
     [Fact]
@@ -274,7 +276,7 @@ internal static partial class WorkflowContractValidator
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["repository"] = "MALIEV-Co-Ltd/Legacy.Maliev.ServiceDefaults",
-                ["ref"] = "7edcd961024868513fd5f373cab3dcb261197f77",
+                ["ref"] = "f938b4b6cb9976ea94fb190f753f77dc84948b56",
                 ["path"] = ".dependencies/Legacy.Maliev.ServiceDefaults",
                 ["persist-credentials"] = "false",
             });
@@ -294,6 +296,7 @@ internal static partial class WorkflowContractValidator
             new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["solution"] = "Legacy.Maliev.CatalogService.slnx",
+                ["dotnet-version"] = "11.0.101",
                 ["use-local-maliev-dependencies"] = "true",
             });
         var gate = RequireMapping(steps.Children[4], "coverage gate");
