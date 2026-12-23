@@ -1,0 +1,58 @@
+name: Catalog exact main resolved Logging dependency proof
+on:
+  pull_request:
+    branches: [codex/catalog-dependency-inventory-base-20261223]
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      LEGACY_DEPLOY_ENABLED: 'false'
+      MalievWorkspaceRoot: ${{ github.workspace }}/.dependencies
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e1eef2f9bfa1fc9b702a601dffc0844274c1ef2d
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: MALIEV-Co-Ltd/Legacy.Maliev.ServiceDefaults
+          ref: f938b4b6cb9976ea94fb190f753f77dc84948b56
+          path: .dependencies/Legacy.Maliev.ServiceDefaults
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: MALIEV-Co-Ltd/Legacy.Maliev.CompatibilityContracts
+          ref: 78e48ffc4ee000df0510cba5e7c7a3c4c4d539d7
+          path: .dependencies/Legacy.Maliev.CompatibilityContracts
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '11.0.101'
+      - name: Restore exact Data project (no application execution)
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = e1eef2f9bfa1fc9b702a601dffc0844274c1ef2d
+          test "$(git -C .dependencies/Legacy.Maliev.ServiceDefaults rev-parse HEAD)" = f938b4b6cb9976ea94fb190f753f77dc84948b56
+          test "$(git -C .dependencies/Legacy.Maliev.CompatibilityContracts rev-parse HEAD)" = 78e48ffc4ee000df0510cba5e7c7a3c4c4d539d7
+          test "$(dotnet --version)" = 11.0.101
+          project=Legacy.Maliev.CatalogService.Data/Legacy.Maliev.CatalogService.Data.csproj
+          dotnet restore "$project" -p:UseLocalMalievDependencies=true -p:TreatWarningsAsErrors=true
+          dotnet list "$project" package --vulnerable --include-transitive --no-restore
+          python3 -B - <<'PY'
+          import json, pathlib, re, xml.etree.ElementTree as ET
+          root=pathlib.Path("Legacy.Maliev.CatalogService.Data")
+          assets=json.loads((root/"obj/project.assets.json").read_text())
+          targets={}
+          for target, libraries in assets["targets"].items():
+              found=sorted(k for k in libraries if k.lower().startswith("microsoft.extensions.logging.abstractions/"))
+              targets[target]=found
+          direct=[n.get("Version") for n in ET.parse(root/"Legacy.Maliev.CatalogService.Data.csproj").iter("PackageReference") if n.get("Include","").lower()=="microsoft.extensions.logging.abstractions"]
+          result={"head":"e1eef2f9bfa1fc9b702a601dffc0844274c1ef2d","requestedDependabotVersion":"11.0.0","directPackageReferences":direct,"resolvedByTarget":targets}
+          result["equalOrGreaterResolved"]=bool(targets) and all(len(v)==1 and re.fullmatch(r"Microsoft[.]Extensions[.]Logging[.]Abstractions/[0-9]+[.][0-9]+[.][0-9]+",v[0],re.I) and tuple(map(int,v[0].split("/")[1].split("."))) >= (11,0,0) for v in targets.values())
+          print(json.dumps(result,sort_keys=True))
+          if not targets or not all(v for v in targets.values()):
+              raise SystemExit("Expected resolved graph evidence missing")
+          PY
