@@ -197,13 +197,8 @@ public sealed class MaterialCollectionFailureFixture : IAsyncLifetime
         });
     }
 
-    public async Task DisposeAsync()
-    {
-        if (admin is not null) await admin.DisposeAsync();
-        rsa.Dispose();
-        await redis.DisposeAsync();
-        await postgres.DisposeAsync();
-    }
+    public Task DisposeAsync() =>
+        FixtureCleanup.DisposeAsync(admin, FixtureCleanup.Sync(rsa), redis, postgres);
 }
 
 public sealed class MaterialCacheFillBarrier(string key)
