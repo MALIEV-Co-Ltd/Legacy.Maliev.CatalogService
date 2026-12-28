@@ -64,7 +64,9 @@ def fixture(root, scope):
 class HealthAliasEnrollmentControls(unittest.TestCase):
     def verify(self, root, document, scope, manifest=MANIFEST):
         ET.ElementTree(document).write(root / "synthetic.trx", encoding="utf-8")
-        return NATIVE.verify_native(root, scope == "full", manifest, aliases=scope == "aliases")
+        # The original count-only fixture has no native IDs from the new metrics roster.
+        return NATIVE.verify_native(root, scope == "full", manifest, aliases=scope == "aliases",
+                                    historical_full=scope == "full")
 
     def test_exact_alias_diagnostic_and_full_scopes_pass(self):
         for scope, count in (("aliases", 5), ("diagnostics", 20), ("full", 4756)):
