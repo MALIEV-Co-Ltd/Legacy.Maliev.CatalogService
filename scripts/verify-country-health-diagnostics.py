@@ -1,6 +1,7 @@
 """Require actual passing Country/health diagnostic native inventory and all counters; forecasts are not results."""
 import collections
 import hashlib
+import importlib.util
 import json
 import re
 from pathlib import Path
@@ -21,9 +22,12 @@ HEALTH_ALIAS_METHODS = (
 HEALTH_ALIAS_CLASS = "Legacy.Maliev.CatalogService.Tests.Controllers.LegacyCatalogHealthHttpTests"
 
 
-def verify_native(root, full=False, manifest_override=None, aliases=False):
+def verify_native(root, full=False, manifest_override=None, aliases=False, *, historical_full=False):
+    if historical_full and (not full or manifest_override is None):
+        raise SystemExit('Historical full evidence requires its original manifest')
     manifest = manifest_override if manifest_override is not None else json.loads((Path(__file__).parent / 'country-health-diagnostic-expected.json').read_text())
-    assert sum(manifest['methods'].values()) == manifest['forecast'] == 20
+    if sum(manifest['methods'].values()) != 20 or manifest['forecast'] != 20:
+        raise SystemExit('Require the original 20 Country/health diagnostic cases')
     expected = dict(manifest['methods'])
     if full and aliases:
         raise SystemExit('Choose full or alias-only evidence, not both')
@@ -51,8 +55,7 @@ def verify_native(root, full=False, manifest_override=None, aliases=False):
             raise SystemExit('XML exceeds finite evidence size bound')
         return data
 
-    def bounded_xml(path, maximum):
-        data = bounded_bytes(path, maximum)
+    def xml(data):
         try:
             text = data.decode('utf-8-sig')
         except UnicodeDecodeError:
@@ -70,7 +73,18 @@ def verify_native(root, full=False, manifest_override=None, aliases=False):
             raise SystemExit('Native GUID must be canonical nonzero lowercase D format')
         return value
 
-    doc = bounded_xml(reports[0], 32 * 1024 * 1024)
+    report = bounded_bytes(reports[0], 32 * 1024 * 1024)
+    roster_digest = None
+    if full and not historical_full:
+        # The CLI's full run always requires the original identities and the #140 test.
+        # Read one snapshot for the roster, diagnostic checks and final proof digest.
+        spec = importlib.util.spec_from_file_location('catalog_metrics_roster', Path(__file__).with_name('catalog_metrics_roster.py'))
+        roster = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(roster)
+        roster_digest = roster.verify_successor(report)
+        expected['.'.join(roster.METRICS[2:])] = 1
+        total = roster.FULL_COUNT
+    doc = xml(report)
     if doc.tag != '{' + ns['t'] + '}TestRun':
         raise SystemExit('Require exact namespaced TestRun')
     summary = doc.findall('./t:ResultSummary', ns)
@@ -134,7 +148,7 @@ def verify_native(root, full=False, manifest_override=None, aliases=False):
     digests = {hashlib.sha256(bounded_bytes(path, 64 * 1024 * 1024)).hexdigest() for path in raw}
     if len(digests) != 1 or len(raw) != 2:
         raise SystemExit('Require two identical generated-inclusive raw coverage copies')
-    coverage = bounded_xml(raw[0], 64 * 1024 * 1024)
+    coverage = xml(bounded_bytes(raw[0], 64 * 1024 * 1024))
     if coverage.tag != 'coverage':
         raise SystemExit('Require exact coverage root')
     packages = coverage.findall('./packages/package')
@@ -142,9 +156,11 @@ def verify_native(root, full=False, manifest_override=None, aliases=False):
         if not any(p.get('name') == 'Legacy.Maliev.CatalogService.' + assembly and p.findall('.//line') for p in packages):
             raise SystemExit('Missing owned executable coverage inventory: ' + assembly)
     proof = {'actualPassed': total, 'countryHealthDiagnosticActualPassed': 0 if aliases else 10, 'failed': 0, 'skipped': 0,
-     'methods': dict(actual), 'trxSha256': hashlib.sha256(bounded_bytes(reports[0], 32 * 1024 * 1024)).hexdigest(),
+     'methods': dict(actual), 'trxSha256': hashlib.sha256(report).hexdigest(),
      'rawSha256': next(iter(digests)), 'rawCopies': len(raw), 'exclusions': [],
      'actualProducerJoinProven': False, 'fullSuiteCoverageFloor': 'separate existing coverage gate' if full else False}
+    if roster_digest is not None:
+        proof['fullRosterSha256'] = roster_digest
     return proof
 
 

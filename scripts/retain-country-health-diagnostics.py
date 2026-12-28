@@ -37,6 +37,12 @@ SOURCES = [
     '.github/workflows/_build-and-test.yml',
     'Legacy.Maliev.CatalogService.Tests/Workflows/WorkflowContractTests.cs',
 ]
+METRICS_SOURCES = [
+    'Legacy.Maliev.CatalogService.Tests/Integration/CatalogMetricsHttpTests.cs',
+    'scripts/catalog_metrics_roster.py',
+    'scripts/test-catalog-metrics-roster.py',
+]
+API_PROJECT = 'Legacy.Maliev.CatalogService.Api/Legacy.Maliev.CatalogService.Api.csproj'
 
 
 def require(message, condition):
@@ -132,8 +138,18 @@ def evidence(root, head):
     spec = importlib.util.spec_from_file_location('trusted_current_diagnostic_gate', REPOSITORY / 'scripts/verify-country-health-diagnostics.py')
     gate = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gate)
+    full = proof['actualPassed'] != manifest['forecast']
+    sources = SOURCES
+    historical_full = False
+    if full:
+        # Choose the full roster from immutable source, never from the claimed pass count.
+        present = set(git('ls-tree', '--name-only', head, '--', *METRICS_SOURCES).decode().splitlines())
+        historical_full = not present
+        if present:
+            require('Reject incomplete metrics source inventory', present == set(METRICS_SOURCES))
+            sources = SOURCES + METRICS_SOURCES + [API_PROJECT]
     require('Recheck original native evidence rather than trusting proof claims', gate.verify_native(
-        root, proof['actualPassed'] != manifest['forecast'], manifest) == proof)
+        root, full, manifest, historical_full=historical_full) == proof)
     wires, gaps = [], []
     for name in sorted(names):
         data = bounded(folder / name, 16 * 1024)
@@ -194,7 +210,7 @@ def evidence(root, head):
                 and status['totalDuration'] >= 0)
     require('Passing native exact-literal assertions cannot coexist with retained literal gaps', not gaps)
     return {'schemaVersion': 1, 'sourceHead': head, 'sourceTree': git('rev-parse', head + '^{tree}').decode().strip(),
-        'sources': {path: digest(git('show', head + ':' + path)) for path in SOURCES},
+        'sources': {path: digest(git('show', head + ':' + path)) for path in sources},
         'nativeProofSha256': digest(proof_bytes), 'trxSha256': proof['trxSha256'], 'rawSha256': proof['rawSha256'],
         'actualPassed': proof['actualPassed'], 'nativeDiagnosticCasesPassed': 10, 'originalExports': wires,
         'sourceLiteralParitySatisfied': not gaps, 'sourceLiteralGapCases': gaps,
