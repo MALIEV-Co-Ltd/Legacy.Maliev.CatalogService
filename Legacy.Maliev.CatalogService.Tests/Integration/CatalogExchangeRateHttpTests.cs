@@ -20,6 +20,7 @@ namespace Legacy.Maliev.CatalogService.Tests.Integration;
 
 public sealed class CatalogExchangeRateHttpTests : IAsyncLifetime
 {
+    private readonly FixtureLifetime lifetime;
     private readonly RSA signingKey = RSA.Create(2048);
     private WebApplication provider = null!;
     private WebApplicationFactory<Program> factory = null!;
@@ -30,7 +31,12 @@ public sealed class CatalogExchangeRateHttpTests : IAsyncLifetime
     private string providerBody = """{"base":"THB","date":"2026-10-03","rates":{"USD":0.03081001}}""";
     private string? query;
 
-    public async Task InitializeAsync()
+    public CatalogExchangeRateHttpTests() =>
+        lifetime = new FixtureLifetime(StartResourcesAsync, ReleaseResourcesAsync);
+
+    public Task InitializeAsync() => lifetime.InitializeAsync();
+
+    private async Task StartResourcesAsync()
     {
         if (string.Equals(Environment.GetEnvironmentVariable("MALIEV_OBSERVABILITY_READ_ONLY_STARTUP"), "true", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("The FX fixture refuses ambient database-validation startup mode before creating its provider.");
@@ -350,14 +356,12 @@ public sealed class CatalogExchangeRateHttpTests : IAsyncLifetime
         return client;
     }
 
-    public async Task DisposeAsync()
-    {
-        originalClient?.Dispose();
-        try { if (factory is not null) await factory.DisposeAsync(); }
-        finally
-        {
-            try { if (provider is not null) await provider.DisposeAsync(); }
-            finally { signingKey.Dispose(); }
-        }
-    }
+    public Task DisposeAsync() => lifetime.DisposeAsync();
+
+    private Task ReleaseResourcesAsync() =>
+        FixtureCleanup.DisposeAsync(
+            originalClient is null ? null : FixtureCleanup.Sync(originalClient),
+            factory,
+            provider,
+            FixtureCleanup.Sync(signingKey));
 }

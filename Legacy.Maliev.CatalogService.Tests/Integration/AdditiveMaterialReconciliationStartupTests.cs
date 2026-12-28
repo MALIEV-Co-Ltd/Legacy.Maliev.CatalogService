@@ -450,12 +450,8 @@ public sealed class AdditiveMaterialStartupFixture : IAsyncLifetime
         });
     }
 
-    public async Task DisposeAsync()
-    {
-        _rsa.Dispose();
-        await _postgres.DisposeAsync();
-        await _redis.DisposeAsync();
-    }
+    public Task DisposeAsync() =>
+        FixtureCleanup.DisposeAsync(FixtureCleanup.Sync(_rsa), _postgres, _redis);
 }
 
 internal sealed class FirstCommitSerializationFailure : DbTransactionInterceptor

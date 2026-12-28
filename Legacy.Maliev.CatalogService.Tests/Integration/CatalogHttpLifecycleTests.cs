@@ -534,11 +534,6 @@ public sealed class CatalogHttpFixture : IAsyncLifetime
             await catalog.MaterialHasSuppliers.CountAsync(), await catalog.MaterialHasSurfaceFinishes.CountAsync()];
     }
 
-    public async Task DisposeAsync()
-    {
-        if (_factory is not null) await _factory.DisposeAsync();
-        _rsa.Dispose();
-        _otherRsa.Dispose();
-        await _postgres.DisposeAsync();
-    }
+    public Task DisposeAsync() =>
+        FixtureCleanup.DisposeAsync(_factory, FixtureCleanup.Sync(_rsa), FixtureCleanup.Sync(_otherRsa), _postgres);
 }

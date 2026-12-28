@@ -135,11 +135,8 @@ public sealed class ReadOnlyCatalogStartupFixture : IAsyncLifetime
         });
     }
 
-    public async Task DisposeAsync()
-    {
-        rsa.Dispose();
-        await postgres.DisposeAsync();
-    }
+    public Task DisposeAsync() =>
+        FixtureCleanup.DisposeAsync(FixtureCleanup.Sync(rsa), postgres);
 }
 
 public sealed class CatalogReadOnlyProbe(bool forbidWrites = true) : DbCommandInterceptor
