@@ -3,7 +3,7 @@
 [![PR validation](https://github.com/MALIEV-Co-Ltd/Legacy.Maliev.CatalogService/actions/workflows/pr-validation.yml/badge.svg)](https://github.com/MALIEV-Co-Ltd/Legacy.Maliev.CatalogService/actions/workflows/pr-validation.yml)
 [![Main CI](https://github.com/MALIEV-Co-Ltd/Legacy.Maliev.CatalogService/actions/workflows/ci-main.yml/badge.svg)](https://github.com/MALIEV-Co-Ltd/Legacy.Maliev.CatalogService/actions/workflows/ci-main.yml)
 
-Temporary .NET 10 compatibility service extracted from the legacy Country,
+Temporary .NET 11 compatibility service extracted from the legacy Country,
 Currency, and Material services in `maliev-web`. It consolidates their public API
 surface while preserving the independently migrated integer-key PostgreSQL databases
 and PascalCase JSON contracts as the new `Maliev.CatalogService` is developed independently.
@@ -58,6 +58,13 @@ Deployment is intentionally validation-only until a dedicated
 not be overwritten by this legacy compatibility service.
 
 ## Validate
+
+Use .NET SDK `11.0.101` to match [CI](.github/workflows/_build-and-test.yml).
+Local builds expect `Legacy.Maliev.ServiceDefaults` and
+`Legacy.Maliev.CompatibilityContracts` in sibling directories by default.
+CI pins both source revisions and validates the Release build.
+The full test suite needs an isolated local Docker engine with BuildKit
+for the PostgreSQL fixtures and build context checks.
 
 ```powershell
 dotnet restore
