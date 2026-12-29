@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -50,6 +51,54 @@ print("synthetic")
         self.assertGreater(child["startTicks"], 0)
         self.assertEqual(["SIGTERM"], child["signals"])
         self.assertLess(child["exit"], 0)
+
+    def assert_group_settled(self, layout):
+        process = self.run_fixture("""
+launcher = os.getpid()
+read, write = os.pipe()
+for i in range(9):
+    pid = os.fork()
+    if pid:
+        if os.environ["LAYOUT"] == "nested" or i == 8:
+            break
+    else:
+        signal.alarm(8)
+        if i == 0 or os.environ["LAYOUT"] == "siblings":
+            os.close(read)
+            os.close(1)
+            os.close(2)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        os.write(write, f"{os.getpid()} ".encode())
+        if os.environ["LAYOUT"] == "siblings":
+            break
+os.close(write)
+if os.getpid() != launcher:
+    signal.pause()
+    os._exit(1)
+with os.fdopen(read) as ready, open(sys.argv[0] + ".pids", "w") as record:
+    record.write(ready.read())
+print("synthetic")
+""", "context", "show", LAYOUT=layout)
+        self.assertNotEqual(0, process.returncode)
+        self.assertEqual("", process.stdout)
+        expected = set(map(int, self.cli.with_suffix(".pids").read_text().split()))
+        self.assertEqual(9, len(expected))
+        row = json.loads(self.proof.read_text())
+        self.assertFalse(row["success"])
+        self.assertEqual(0, row["launcher"]["exit"])
+        self.assertTrue(row["exitConfirmed"])
+        self.assertEqual(9, len(row["adopted"]))
+        self.assertEqual(expected, {child["pid"] for child in row["adopted"]})
+        for child in row["adopted"]:
+            self.assertGreater(child["startTicks"], 0)
+            self.assertEqual(["SIGTERM", "SIGKILL"], child["signals"])
+            self.assertEqual(-signal.SIGKILL, child["exit"])
+
+    def test_shutdown_grace_is_shared_by_abandoned_siblings(self):
+        self.assert_group_settled("siblings")
+
+    def test_shutdown_grace_is_shared_by_newly_adopted_generations(self):
+        self.assert_group_settled("nested")
 
     def test_cancellation_retains_exact_command_exit_and_redacts_output(self):
         process = self.run_fixture("""

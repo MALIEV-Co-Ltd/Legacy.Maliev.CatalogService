@@ -1,4 +1,5 @@
 """Run one bounded command in a dedicated, single-threaded Linux helper."""
+from contextlib import ExitStack
 import ctypes
 import os
 from pathlib import Path
@@ -56,46 +57,60 @@ def identify_child(pid):
     return int(fields[19])
 
 
-def terminate_child(pid, deadline, receipt):
-    # A retained child PID cannot be recycled until we wait for it. The pidfd
-    # additionally binds every signal to a single kernel process instance.
-    fd = os.pidfd_open(pid)
-    try:
-        start = identify_child(pid)
-        if receipt.setdefault("startTicks", start) != start:
-            raise RuntimeError("Owned process identity changed")
-        with selectors.DefaultSelector() as selector:
-            selector.register(fd, selectors.EVENT_READ)
-            for sig in (signal.SIGTERM, signal.SIGKILL):
-                if selector.select(0):
-                    return
+def terminate_batch(rows, grace, deadline):
+    # No child is reaped while we bind its identity and signal via pidfd.
+    # Give all siblings a chance to stop before waiting for any one of them.
+    with ExitStack() as fds, selectors.DefaultSelector() as live:
+        for row in rows:
+            remaining(deadline)
+            pid = row["pid"]
+            fd = os.pidfd_open(pid)
+            fds.callback(os.close, fd)
+            start = identify_child(pid)
+            if row.setdefault("startTicks", start) != start:
+                raise RuntimeError("Owned process identity changed")
+            live.register(fd, selectors.EVENT_READ, row)
+
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            for key, _ in live.select(0):
+                live.unregister(key.fd)
+            for key in list(live.get_map().values()):
                 remaining(deadline)
                 try:
-                    signal.pidfd_send_signal(fd, sig)
+                    signal.pidfd_send_signal(key.fd, sig)
                 except ProcessLookupError:
-                    return
-                receipt["signals"].append(sig.name)
-                if selector.select(min(0.5, remaining(deadline))):
-                    return
-            raise TimeoutError("Owned process exit unconfirmed")
-    finally:
-        os.close(fd)
+                    live.unregister(key.fd)
+                else:
+                    key.data["signals"].append(sig.name)
+
+            # All generations share one TERM grace. For a late adoption allow
+            # one short exit observation before escalation, within the deadline.
+            until = deadline
+            if sig == signal.SIGTERM:
+                until = min(deadline, max(grace, time.monotonic() + 0.01))
+            while live.get_map() and (wait := until - time.monotonic()) > 0:
+                for key, _ in live.select(wait):
+                    live.unregister(key.fd)
+            if not live.get_map():
+                return
+        raise TimeoutError("Owned process exit unconfirmed")
 
 
 def settle(process, log):
-    deadline = time.monotonic() + 4
+    start = time.monotonic()
+    grace, deadline = start + 0.5, start + 4
     if process is not None:
         if process.poll() is None:
-            terminate_child(process.pid, deadline, log["launcher"])
+            terminate_batch([log["launcher"]], grace, deadline)
         log["launcher"]["exit"] = process.wait(timeout=remaining(deadline))
     # Only this dedicated helper's adopted children. No recursive tree kill,
     # process-group signalling, name matching or polling of external processes.
     while pending := children():
-        for pid in pending:
-            remaining(deadline)
-            row = {"pid": pid, "signals": []}
-            log["adopted"].append(row)
-            terminate_child(pid, deadline, row)
+        batch = [{"pid": pid, "signals": []} for pid in pending]
+        log["adopted"].extend(batch)
+        terminate_batch(batch, grace, deadline)
+        for row in batch:
+            pid = row["pid"]
             # A pidfd can report exit before waitpid exposes the terminal
             # status to this parent, especially under an attached tracer.
             while True:
