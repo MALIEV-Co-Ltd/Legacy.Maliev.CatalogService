@@ -28,7 +28,7 @@ public sealed class WorkflowContractTests
         AssertMutationRejected("          dotnet-version: '11.0.101'\n", "");
         AssertMutationRejected("dotnet-version: '11.0.101'", "dotnet-version: '11.0.x'");
         AssertMutationRejected("      CATALOG_SOURCE_DIAGNOSTIC_OUTPUT_DIRECTORY: ${{ github.workspace }}/runner-results/country-health-diagnostics\n", "");
-        AssertMutationRejected("      - name: Verify full 3788 executions and original Country/health diagnostic exports\n        run: python3 -B scripts/verify-country-health-diagnostics.py runner-results --full --exports\n", "");
+        AssertMutationRejected("      - name: Verify full Catalog test roster and original Country/health diagnostic exports\n        run: python3 -B scripts/verify-country-health-diagnostics.py runner-results --full --exports\n", "");
     }
 
     [Fact]
@@ -305,7 +305,8 @@ internal static partial class WorkflowContractValidator
         RequireScalarValue(gate, "run", "python3 -B scripts/verify-runner-coverage.py runner-results");
         var diagnostic = RequireMapping(steps.Children[5], "diagnostic gate");
         if (diagnostic.Children.Count != 2) throw new InvalidOperationException("Diagnostic gate must only name and execute the owned validator.");
-        RequireScalarValue(diagnostic, "name", "Verify full 3788 executions and original Country/health diagnostic exports");
+        // The roster preserves all 4,756 historical cases and adds one numeric metrics regression.
+        RequireScalarValue(diagnostic, "name", "Verify full Catalog test roster and original Country/health diagnostic exports");
         RequireScalarValue(diagnostic, "run", "python3 -B scripts/verify-country-health-diagnostics.py runner-results --full --exports");
         var artifact = RequireMapping(steps.Children[6], "validation artifact");
         if (artifact.Children.Count != 4) throw new InvalidOperationException("Evidence retention must remain unconditional.");
