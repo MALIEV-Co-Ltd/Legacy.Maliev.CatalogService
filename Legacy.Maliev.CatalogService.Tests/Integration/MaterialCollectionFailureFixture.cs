@@ -125,9 +125,11 @@ public sealed class MaterialCollectionFailureFixture : IAsyncLifetime
                 });
             });
         });
-        Assert.Equal("Production", host.Services.GetRequiredService<IWebHostEnvironment>().EnvironmentName);
-        Assert.False(host.Services.GetRequiredService<IConfiguration>().GetValue<bool>("InstantQuotationCatalog:ReconciliationEnabled"));
-        return host;
+        return FixtureCleanup.Validate(host, static factory =>
+        {
+            Assert.Equal("Production", factory.Services.GetRequiredService<IWebHostEnvironment>().EnvironmentName);
+            Assert.False(factory.Services.GetRequiredService<IConfiguration>().GetValue<bool>("InstantQuotationCatalog:ReconciliationEnabled"));
+        });
     }
 
     public HttpClient Client(WebApplicationFactory<Program> host, string authority = "full")

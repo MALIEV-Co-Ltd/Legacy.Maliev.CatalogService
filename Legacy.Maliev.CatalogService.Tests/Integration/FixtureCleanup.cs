@@ -4,6 +4,29 @@ namespace Legacy.Maliev.CatalogService.Tests.Integration;
 
 internal static class FixtureCleanup
 {
+    // A caller's using declaration only acquires the host after validation succeeds.
+    internal static T Validate<T>(T resource, Action<T> validate) where T : IDisposable
+    {
+        try
+        {
+            validate(resource);
+            return resource;
+        }
+        catch (Exception validationFailure)
+        {
+            try
+            {
+                resource.Dispose();
+            }
+            catch (Exception cleanupFailure)
+            {
+                throw new AggregateException(validationFailure, cleanupFailure);
+            }
+
+            throw;
+        }
+    }
+
     // Preserve teardown order. A failed or cancelled release must not strand later resources.
     internal static async Task DisposeAsync(params IAsyncDisposable?[] resources)
     {
