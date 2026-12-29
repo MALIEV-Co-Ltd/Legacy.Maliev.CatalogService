@@ -65,7 +65,8 @@ public sealed class AdditiveMaterialReconciliationStartupTests(AdditiveMaterialS
             await context.SaveChangesAsync();
         }
         string before = await fixture.SnapshotAsync();
-        Assert.ThrowsAny<Exception>(() => { using var host = fixture.Start(true); _ = host.Services; });
+        using (var host = fixture.Create(true))
+            Assert.ThrowsAny<Exception>(() => { _ = host.Services; });
         Assert.Equal(before, await fixture.SnapshotAsync());
     }
 
@@ -140,7 +141,8 @@ public sealed class AdditiveMaterialReconciliationStartupTests(AdditiveMaterialS
         Assert.True(await admin.GetDatabase().KeyExistsAsync("legacy:catalog:materials:all:v1"));
         try
         {
-            Assert.ThrowsAny<Exception>(() => { using var host = fixture.Start(true, restricted); _ = host.Services; });
+            using (var host = fixture.Create(true, restricted))
+                Assert.ThrowsAny<Exception>(() => { _ = host.Services; });
             await using var context = fixture.Context();
             Assert.Equal(26, await context.Materials.CountAsync());
             string committed = await fixture.SnapshotAsync();
@@ -187,7 +189,8 @@ public sealed class AdditiveMaterialReconciliationStartupTests(AdditiveMaterialS
             await context.SaveChangesAsync();
         }
         string before = await fixture.SnapshotAsync();
-        Assert.ThrowsAny<Exception>(() => { using var host = fixture.Start(true); _ = host.Services; });
+        using (var host = fixture.Create(true))
+            Assert.ThrowsAny<Exception>(() => { _ = host.Services; });
         Assert.Equal(before, await fixture.SnapshotAsync());
     }
 
@@ -386,6 +389,11 @@ public sealed class AdditiveMaterialStartupFixture : IAsyncLifetime
     }
 
     public WebApplicationFactory<Program> Start(bool? enabled, string? redisConnection = null)
+        => FixtureCleanup.Validate(Create(enabled, redisConnection), host =>
+            Assert.Equal(enabled ?? false, host.Services.GetRequiredService<IConfiguration>().GetValue<bool>("InstantQuotationCatalog:ReconciliationEnabled")));
+
+    // The refusal tests own the factory before checking that Services throws.
+    internal WebApplicationFactory<Program> Create(bool? enabled, string? redisConnection = null)
     {
         var host = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
@@ -409,7 +417,6 @@ public sealed class AdditiveMaterialStartupFixture : IAsyncLifetime
                 builder.UseSetting(setting.Key, setting.Value);
             }
         });
-        Assert.Equal(enabled ?? false, host.Services.GetRequiredService<IConfiguration>().GetValue<bool>("InstantQuotationCatalog:ReconciliationEnabled"));
         return host;
     }
 

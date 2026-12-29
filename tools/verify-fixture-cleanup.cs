@@ -16,6 +16,10 @@ await Check(null, null);
 await Check(first, null);
 await Check(null, cancelled);
 await Check(first, cancelled);
+CheckHandoff(null, null);
+CheckHandoff(first, null);
+CheckHandoff(cancelled, null);
+CheckHandoff(first, cancelled);
 var lifetimeChecks = Task.WhenAll(
     CheckBeforeStart(),
     CheckImmediate(null, null),
@@ -38,7 +42,7 @@ catch
     return 1;
 }
 
-Console.WriteLine("Four release and nine fixture lifetime scenarios passed.");
+Console.WriteLine("Four release, four handoff and nine fixture lifetime scenarios passed.");
 return 0;
 
 async Task Check(Exception? syncError, Exception? asyncError)
@@ -82,6 +86,36 @@ void Release(string name, Exception? error)
 static void Require(bool condition, string message)
 {
     if (!condition) throw new InvalidOperationException(message);
+}
+
+static void CheckHandoff(Exception? validationError, Exception? cleanupError)
+{
+    int releases = 0;
+    var resource = new SynchronousProbe(() =>
+    {
+        releases++;
+        if (cleanupError is not null) throw cleanupError;
+    });
+    Exception? observed = null;
+    try
+    {
+        using var returned = FixtureCleanup.Validate(resource, _ =>
+        {
+            if (validationError is not null) throw validationError;
+        });
+        Require(ReferenceEquals(returned, resource) && releases == 0, "Return the live resource to its caller.");
+    }
+    catch (Exception error)
+    {
+        observed = error;
+    }
+
+    Require(releases == 1, "Exactly one owner must release the resource.");
+    if (validationError is not null && cleanupError is not null)
+        Require(observed is AggregateException both && both.InnerExceptions.SequenceEqual([validationError, cleanupError]),
+            "Keep validation and cleanup failures in order.");
+    else
+        Require(ReferenceEquals(observed, validationError), "Preserve the original validation outcome.");
 }
 
 static async Task<Exception?> Observe(Task task)
