@@ -153,6 +153,57 @@ public sealed class ThaiAddressLookupTests
         Assert.Null(large.UniqueFields.District);
         Assert.Null(large.UniqueFields.Subdistrict);
         Assert.Null(large.UniqueFields.Postcode);
+
+        // When the province is explicit, matching and unrelated province words in detail stay intact.
+        foreach (var (detail, labels, code) in new[]
+        {
+            ("36/1 Bangkok Bank,", "District Bang Rak Province Bangkok", "10"),
+            ("36/1 Bangkok Tower", "Province Nonthaburi 11000", "12"),
+            ("๓๖/๑ ธนาคาร กรุงเทพฯ", "เขตบางรัก จ.กรุงเทพมหานคร", "10"),
+            ("๓๖/๑ ธนาคาร กทม.", "จ.นนทบุรี", "12")
+        })
+        {
+            var text = $"{detail} {labels}";
+            var result = lookup.Resolve(new() { Text = text });
+            Assert.Equal("ambiguous", result.Outcome);
+            Assert.Equal(code, result.UniqueFields.Province?.Code);
+            Assert.Equal(text, result.OriginalText);
+            Assert.Equal(detail, result.DetailText);
+            Assert.All(result.ExtractedSpans, span => Assert.True(span.Start > detail.Length));
+        }
+
+        // A province word inside a labelled place is part of its name, never a second span.
+        foreach (var (label, kind, province) in new (string, string, string?)[]
+        {
+            ("District Mueang Nonthaburi", "district", "12"),
+            ("Bangkok Noi District", "district", "10"),
+            ("District Tak Bai", "district", "96"),
+            ("ต. อ่างทอง", "subdistrict", null)
+        })
+        {
+            var text = $"๓๖/๑ อาคาร A {label}";
+            var result = lookup.Resolve(new() { Text = text });
+            Assert.Equal("ambiguous", result.Outcome);
+            Assert.Equal(province, result.UniqueFields.Province?.Code);
+            Assert.Null(result.UniqueFields.Subdistrict);
+            Assert.Null(result.UniqueFields.Postcode);
+            Assert.Equal("๓๖/๑ อาคาร A", result.DetailText);
+            var span = Assert.Single(result.ExtractedSpans);
+            Assert.Equal(new AddressSpan(text.Length - label.Length, label.Length, kind, label), span);
+        }
+
+        // The Kelvin sign has the same invariant lowercase key as K.
+        foreach (var label in new[] { "Bang\u212Aok", "Province Bang\u212Aok", "Province Bangkok Bang\u212Aok" })
+        {
+            var result = lookup.Resolve(new() { Text = label });
+            Assert.Equal("ambiguous", result.Outcome);
+            Assert.Equal("10", result.UniqueFields.Province?.Code);
+            Assert.Equal(string.Empty, result.DetailText);
+            Assert.All(result.ExtractedSpans, span => Assert.Equal(span.Text, label.Substring(span.Start, span.Length)));
+        }
+
+        var repeated = string.Concat(Enumerable.Repeat("กทม. ", 30)) + "Bank";
+        Assert.Equal(repeated, lookup.Resolve(new() { Text = $"Province Bangkok {repeated}" }).DetailText);
     }
 
     [Theory]
@@ -177,6 +228,42 @@ public sealed class ThaiAddressLookupTests
         var missing = lookup.Resolve(new() { Text = "ต.คลองข่อย อ.ปากเกร็ด จ.นนทบุรี" });
         Assert.Equal("exact", missing.Outcome);
         Assert.Null(missing.UniqueFields.Postcode);
+
+        var narrowed = lookup.Resolve(new() { Text = "36/1 Ang Thong Subdistrict Ratchaburi" });
+        Assert.Equal("exact", narrowed.Outcome);
+        Assert.Equal("700108", narrowed.UniqueFields.Subdistrict?.Code);
+        Assert.Null(narrowed.UniqueFields.Postcode);
+        Assert.Equal("36/1", narrowed.DetailText);
+        Assert.Equal(new[] { "Ang Thong Subdistrict", "Ratchaburi" }, narrowed.ExtractedSpans.Select(s => s.Text));
+
+        const string address = "๓๖/๑ Subdistrict Suan Yai District Mueang Nonthaburi Province Nonthaburi ๑๑๐๐๐";
+        var adjacent = lookup.Resolve(new() { Text = address });
+        Assert.Equal("exact", adjacent.Outcome);
+        Assert.Equal("120101", adjacent.UniqueFields.Subdistrict?.Code);
+        Assert.Equal("11000", adjacent.UniqueFields.Postcode);
+        Assert.Equal(address, adjacent.OriginalText);
+        Assert.Equal("๓๖/๑", adjacent.DetailText);
+        Assert.Equal(new[] { "Subdistrict Suan Yai", "District Mueang Nonthaburi", "Province Nonthaburi", "๑๑๐๐๐" }, adjacent.ExtractedSpans.Select(s => s.Text));
+
+        foreach (var text in new[]
+        {
+            "District Tak Bai Tak",
+            "District Mueang Nonthaburi Province Chiang Mai",
+            "District Mueang Nonthaburi Province",
+            "District Tak Bai Province Narathiwat Bangkok",
+            "District Tak Bai Province Narathiwat Bangkok ๙๖๑๑๐ Thailand",
+            "Province Nonthaburi กทม.11000"
+        })
+        {
+            var conflict = lookup.Resolve(new() { Text = text });
+            Assert.Equal("conflict", conflict.Outcome);
+            Assert.Contains("province", conflict.Conflicts);
+            Assert.Empty(conflict.Candidates);
+            Assert.Empty(conflict.ExtractedSpans);
+            Assert.Null(conflict.UniqueFields.Province);
+            Assert.Equal(text, conflict.DetailText);
+        }
+
         Assert.Throws<ArgumentException>(() => lookup.Resolve(new() { Text = "x", Constraints = new() { Q = "x" } }));
     }
 

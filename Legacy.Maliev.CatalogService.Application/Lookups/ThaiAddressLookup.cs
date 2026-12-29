@@ -9,7 +9,10 @@ namespace Legacy.Maliev.CatalogService.Application.Lookups;
 public sealed class ThaiAddressLookup
 {
     private readonly AddressCombination[] rows;
-    private readonly (string Kind, Regex Names, Regex Prefixes, Dictionary<string, HashSet<string>> Codes)[] components;
+    private readonly (string Kind, Regex Prefixes, Dictionary<string, HashSet<string>> Codes)[] components;
+    private readonly Regex labelledNames;
+    private readonly Regex bareProvinces;
+    private const string AddressEnd = @"[\s,.]*(?:(?:Thailand|ประเทศไทย)[\s,.]*)?$";
     /// <summary>Immutable source version; empty means unavailable.</summary>
     public string DatasetVersion { get; }
 
@@ -31,20 +34,24 @@ public sealed class ThaiAddressLookup
 
         if (rows.DistinctBy(x => (x.Subdistrict.Code, x.Postcode)).Count() != rows.Length || rows.Select(x => x.Province).GroupBy(x => x.Code).Any(g => g.Distinct().Count() != 1) || rows.Select(x => x.District).GroupBy(x => x.Code).Any(g => g.Distinct().Count() != 1) || rows.Select(x => x.Subdistrict).GroupBy(x => x.Code).Any(g => g.Distinct().Count() != 1))
             throw new InvalidDataException("Duplicate or conflicting Thai hierarchy entries.");
-        components = new[]
+        var levels = new[]
         {
             (Kind: "province", Prefix: @"(?:จ\s*\.|จังหวัด|Province\s+)", Suffix: "Province", Areas: rows.Select(x => x.Province)),
             (Kind: "district", Prefix: @"(?:อ\s*\.|อำเภอ|เขต|Amphoe\s+|District\s+)", Suffix: "(?:Amphoe|District)", Areas: rows.Select(x => x.District)),
             (Kind: "subdistrict", Prefix: @"(?:ต\s*\.|ตำบล|แขวง|Tambon\s+|Subdistrict\s+)", Suffix: "(?:Tambon|Subdistrict)", Areas: rows.Select(x => x.Subdistrict))
         }.Select(level =>
         {
-            var names = level.Areas.Distinct().SelectMany(a => Aliases(a).Select(n => (Area: a, Name: n))).GroupBy(x => x.Name, StringComparer.OrdinalIgnoreCase).OrderByDescending(g => g.Key.Length).ToArray();
+            var names = level.Areas.Distinct().SelectMany(a => Aliases(a).Select(n => (Area: a, Name: n))).GroupBy(x => NameKey(x.Name), StringComparer.Ordinal).OrderByDescending(g => g.Key.Length).ToArray();
             var alternatives = string.Join('|', names.Select(g => Regex.Escape(g.Key).Replace("\\ ", @"\s+", StringComparison.Ordinal)));
-            return (level.Kind,
-                new Regex($@"(?<![\p{{L}}\p{{M}}])(?:{level.Prefix}\s*(?<name>{alternatives})|(?<name>{alternatives})\s+{level.Suffix})(?![\p{{L}}\p{{M}}])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)),
-                new Regex($@"(?<![\p{{L}}\p{{M}}])(?:{level.Prefix}|{level.Suffix}(?![\p{{L}}\p{{M}}]))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)),
-                names.ToDictionary(g => g.Key, g => g.Select(x => x.Area.Code).ToHashSet(StringComparer.Ordinal), StringComparer.OrdinalIgnoreCase));
+            return (level.Kind, Alternatives: alternatives,
+                Label: $@"(?<![\p{{L}}\p{{M}}])(?:{level.Prefix}\s*(?<{level.Kind}>{alternatives})|(?<{level.Kind}>{alternatives})\s+{level.Suffix})(?![\p{{L}}\p{{M}}])",
+                Prefixes: new Regex($@"(?<![\p{{L}}\p{{M}}])(?:{level.Prefix}|{level.Suffix}(?![\p{{L}}\p{{M}}]))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)),
+                Codes: names.ToDictionary(g => g.Key, g => g.Select(x => x.Area.Code).ToHashSet(StringComparer.Ordinal), StringComparer.Ordinal));
         }).ToArray();
+        components = levels.Select(level => (level.Kind, level.Prefixes, level.Codes)).ToArray();
+        labelledNames = new Regex(string.Join('|', levels.Select(level => level.Label)), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+        var provinces = levels.Single(level => level.Kind == "province").Alternatives;
+        bareProvinces = new Regex($@"(?<![\p{{L}}\p{{M}}])(?:{provinces})(?![\p{{L}}\p{{M}}])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
     }
 
     /// <summary>Returns all matching combinations through bounded pages.</summary>
@@ -131,32 +138,37 @@ public sealed class ThaiAddressLookup
         var text = NormalizeDigits(request.Text);
         var found = new List<(string Kind, HashSet<string> Codes, AddressSpan Span)>();
         var conflicts = new List<string>();
-        foreach (var level in components)
+        // Consume labels in text order. A district ending in "Nonthaburi" must not
+        // also take "Nonthaburi Province" from the next labelled component.
+        foreach (Match match in labelledNames.Matches(text))
         {
-            foreach (Match match in level.Names.Matches(text))
-            {
-                var name = Regex.Replace(match.Groups["name"].Value, @"\s+", " ");
-                var codes = level.Codes[name];
+            var level = components.Single(c => match.Groups[c.Kind].Success);
+            var name = NameKey(match.Groups[level.Kind].Value);
+            if (level.Codes.TryGetValue(name, out var codes))
                 found.Add((level.Kind, codes, new(match.Index, match.Length, level.Kind, request.Text.Substring(match.Index, match.Length))));
-            }
+            else
+                conflicts.Add(level.Kind);
+        }
 
-            // Explicit but unknown components must not be silently ignored.
+        // Explicit but unknown components must not be silently ignored.
+        foreach (var level in components)
             foreach (Match prefix in level.Prefixes.Matches(text))
                 if (!found.Any(f => f.Kind == level.Kind && f.Span.Start <= prefix.Index && f.Span.Start + f.Span.Length > prefix.Index))
                     conflicts.Add(level.Kind);
-        }
 
-        // Bare province names are common, including Bangkok; bare district/street names are unsafe to remove.
-        if (!found.Any(f => f.Kind == "province"))
+        var province = components.Single(c => c.Kind == "province");
+        var lastLabel = found.Any(f => f.Kind == "province") ? found[^1].Span : null;
+        foreach (var match in ProvinceNames(text, lastLabel))
         {
-            foreach (var province in rows.Select(x => x.Province).Distinct())
-                foreach (var name in Aliases(province).OrderByDescending(n => n.Length))
-                    foreach (Match match in Regex.Matches(text, $@"(?<![\p{{L}}\p{{M}}]){Regex.Escape(name)}(?![\p{{L}}\p{{M}}])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)))
-                        if (!IsDetailName(text, match.Index, match.Length) && !found.Any(f => f.Kind == "province" && f.Span.Start == match.Index))
-                            found.Add(("province", new HashSet<string> { province.Code }, new(match.Index, match.Length, "province", request.Text.Substring(match.Index, match.Length))));
+            if (found.Any(f => f.Span.Start < match.Index + match.Length && match.Index < f.Span.Start + f.Span.Length) || IsDetailName(text, match.Index, match.Length))
+                continue;
+            if (province.Codes.TryGetValue(NameKey(match.Value), out var codes))
+                found.Add(("province", codes, new(match.Index, match.Length, "province", request.Text.Substring(match.Index, match.Length))));
+            else
+                conflicts.Add("province");
         }
 
-        foreach (Match match in Regex.Matches(text, @"(?<![\p{L}\d/])\d{5}(?=[\s,.]*(?:(?:Thailand|ประเทศไทย)[\s,.]*)?$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)))
+        foreach (Match match in Regex.Matches(text, @"(?<![\p{L}\d/])\d{5}(?=" + AddressEnd + ")", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)))
             if (!Regex.IsMatch(text[..match.Index], @"(?:บ้านเลขที่|ห้อง|ยูนิต|House|Unit|Room)\s*(?:No\.?\s*)?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)))
                 found.Add(("postcode", new HashSet<string> { match.Value }, new(match.Index, match.Length, "postcode", request.Text.Substring(match.Index, match.Length))));
         bool Matches(AddressCombination row, (string Kind, HashSet<string> Codes, AddressSpan Span) part) => part.Codes.Contains(part.Kind switch
@@ -190,6 +202,32 @@ public sealed class ThaiAddressLookup
 
         return new(DatasetVersion, request.Text, text, outcome, matches.Take(50).ToArray(), matches.Length > 50, new(Unique(matches.Select(r => r.Province)), Unique(matches.Select(r => r.District)), Unique(matches.Select(r => r.Subdistrict)), found.Any(f => f.Kind == "postcode") || constraints.Postcode is not null ? Unique(matches.Select(r => r.Postcode)) : null),
             outcome is "exact" or "ambiguous" ? detail.ToString().Trim() : request.Text, spans, conflicts.Distinct().ToArray());
+    }
+
+    // Match case and whitespace on keys only, preserving UTF-16 offsets in the original.
+    private static string NameKey(string name) => Regex.Replace(name, @"\s+", " ").ToLowerInvariant();
+
+    private IEnumerable<Match> ProvinceNames(string text, AddressSpan? lastLabel)
+    {
+        if (lastLabel is null)
+            return bareProvinces.Matches(text);
+
+        // With a labelled province, keep business names and other detail intact.
+        // Only a complete sequence of provinces before the optional postcode and country
+        // can contradict it. Check each separator once, even with repeated dotted aliases.
+        var cursor = lastLabel.Start + lastLabel.Length;
+        var matches = bareProvinces.Matches(text, cursor);
+        foreach (Match match in matches)
+        {
+            if (cursor == match.Index || text[cursor..match.Index].Any(c => !char.IsWhiteSpace(c) && c is not (',' or '.')))
+                return [];
+            cursor = match.Index + match.Length;
+            // The dot in กทม. can also separate the alias from a postcode.
+            if (match.Value.EndsWith('.'))
+                cursor--;
+        }
+
+        return Regex.IsMatch(text[cursor..], @"^(?:[\s,.]+\d{5})?" + AddressEnd, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)) ? matches : [];
     }
 
     private static bool IsDetailName(string text, int start, int length) =>
