@@ -209,9 +209,10 @@ public sealed class CatalogBuildContextParityTests
 
     private static async Task<string> DockerAsync(params string[] arguments)
     {
+        var supervised = OperatingSystem.IsLinux();
         using var process = new Process
         {
-            StartInfo = new ProcessStartInfo("docker")
+            StartInfo = new ProcessStartInfo(supervised ? "python3" : "docker")
             {
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
@@ -219,6 +220,16 @@ public sealed class CatalogBuildContextParityTests
                 CreateNoWindow = true,
             },
         };
+        if (supervised)
+        {
+            var options = process.StartInfo.ArgumentList;
+            options.Add("-I");
+            options.Add("-B");
+            options.Add("-S");
+            options.Add(Path.Combine(FindRoot(), "scripts", "catalog_build_context.py"));
+            options.Add(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            options.Add(Guid.NewGuid().ToString("N"));
+        }
         foreach (var argument in arguments)
         {
             process.StartInfo.ArgumentList.Add(argument);
@@ -237,7 +248,9 @@ public sealed class CatalogBuildContextParityTests
         {
             if (!process.HasExited)
             {
-                process.Kill(entireProcessTree: true);
+                // The Linux helper settles its own children before the outer deadline.
+                // A stalled helper is a failed proof. Never traverse a Linux process tree.
+                process.Kill(entireProcessTree: !supervised);
                 using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                 await process.WaitForExitAsync(cleanup.Token);
             }
