@@ -31,6 +31,9 @@ jobs:
       - name: Verify checked-out source and validation harness
         shell: bash
         run: python3 tools/catalog-smoke-fixture/source_admission.py "$SOURCE_HEAD"
+      - name: Verify startup cleanup with isolated fixture commands
+        shell: bash
+        run: python3 -I -B -m unittest discover -s scripts/tests -p test_catalog_smoke_custody.py
       - name: Verify immutable dependency pins against governed workflows
         shell: bash
         run: |
@@ -62,24 +65,59 @@ jobs:
         with:
           dotnet-version: '11.0.101'
       - name: Build actual Dockerfile and inspect .NET runtime without publication
+        id: proof
+        timeout-minutes: 17
         shell: bash
         run: |
           set -euo pipefail
           test "$(git -C .dependencies/Legacy.Maliev.ServiceDefaults rev-parse HEAD)" = "$DEFAULTS_REF"
           test "$(git -C .dependencies/Legacy.Maliev.CompatibilityContracts rev-parse HEAD)" = "$CONTRACTS_REF"
-          image="catalog-ab:$SOURCE_HEAD"
-          trap 'docker image rm "$image" >/dev/null 2>&1 || true' EXIT
-          docker build --pull --file Legacy.Maliev.CatalogService.Api/Dockerfile --tag "$image" .
-          runtimes="$(docker run --rm --network none --cap-drop ALL \
+          umask 077
+          manage() { python3 -I -B tools/catalog-smoke-fixture/smoke_custody.py "$@"; }
+          CATALOG_PROOF_NONCE="$(manage init)"
+          export CATALOG_PROOF_NONCE
+          private="$RUNNER_TEMP/catalog-smoke-$CATALOG_PROOF_NONCE"
+          export DOCKER_CONFIG="$private/client" BUILDX_CONFIG="$private/buildx"
+          cleanup() {
+            local status=$?
+            trap - EXIT
+            trap '' HUP INT TERM
+            if ! manage cleanup; then
+              if (( status == 0 )); then status=1; fi
+            fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          trap 'exit 129' HUP
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+            printf 'nonce=%s\n' "$CATALOG_PROOF_NONCE" >> "$GITHUB_OUTPUT"
+          fi
+          image="$(manage image)"
+          runtimes="$(manage runtime --network none --cap-drop ALL \
             --security-opt no-new-privileges --entrypoint dotnet "$image" --list-runtimes)"
           grep -Eq '^Microsoft\.AspNetCore\.App 11\.' <<< "$runtimes"
-          docker image inspect --format 'Built image: {{.Id}}; configured user: {{.Config.User}}' "$image"
-          fixture_dir="$(mktemp -d)"
+          timeout --kill-after=3 12 docker image inspect --format 'Built image: {{.Id}}; configured user: {{.Config.User}}' "$image"
+          fixture_dir="$private/fixture"
           chmod 0755 "$fixture_dir"
-          trap 'rm -rf -- "$fixture_dir"; docker image rm "$image" >/dev/null 2>&1 || true' EXIT
           test "$(dotnet --version)" = 11.0.101
-          dotnet publish tools/catalog-smoke-fixture/CatalogSmokeFixture.csproj \
-            --configuration Release --output "$fixture_dir" --self-contained false \
-            -p:UseAppHost=false -p:MalievWorkspaceRoot="$PWD/.dependencies"
-          id="$(docker image inspect --format '{{.Id}}' "$image")"
+          # The read-only fixture bind is consumed by the image's non-root user.
+          (
+            umask 022
+            dotnet publish tools/catalog-smoke-fixture/CatalogSmokeFixture.csproj \
+              --configuration Release --output "$fixture_dir" --self-contained false \
+              -p:UseAppHost=false -p:MalievWorkspaceRoot="$PWD/.dependencies"
+          )
+          id="$(timeout --kill-after=3 12 docker image inspect --format '{{.Id}}' "$image")"
           bash tools/catalog-smoke-fixture/run_container_pair.sh "$id" "$fixture_dir/CatalogSmokeFixture.dll"
+      - name: Recheck Catalog startup resource ownership even after cancellation
+        if: always() && steps.proof.outputs.nonce != ''
+        timeout-minutes: 2
+        shell: bash
+        env:
+          CATALOG_PROOF_NONCE: ${{ steps.proof.outputs.nonce }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          python3 -I -B tools/catalog-smoke-fixture/smoke_custody.py cleanup --final
