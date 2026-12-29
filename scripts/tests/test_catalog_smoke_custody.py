@@ -252,6 +252,7 @@ class OwnershipTests(unittest.TestCase):
         self.calls = []
         self.rows = {}
         self.sticky = None
+        self.pull_failure = False
         self.boundary = ["sha256:" + "c" * 64, "a" * 64, False, None, None, False, None, []]
 
     def own(self, role, digest):
@@ -263,6 +264,11 @@ class OwnershipTests(unittest.TestCase):
 
     def command(self, *args, **kwargs):
         self.calls.append(args)
+        if args == ("pull", self.custody.POSTGRES):
+            if self.pull_failure:
+                raise RuntimeError("Pull failed")
+            self.rows[args[1]] = [self.boundary[0], ""]
+            return ""
         if args[1] == "inspect":
             if "HostConfig" in args[-2]:
                 return "\n".join(json.dumps(value) for value in self.boundary)
@@ -302,6 +308,49 @@ class OwnershipTests(unittest.TestCase):
             self.proof.cleanup()
         self.assertEqual(["healthy-api", "healthy"], self.record["unresolved"])
         self.assertFalse(any(cmd[1] == "rm" for cmd in self.calls))
+
+    def test_preloaded_postgres_uses_the_pulled_identity_without_owning_the_image(self):
+        tag = self.custody.POSTGRES
+        self.rows[tag] = ["sha256:" + "d" * 64, ""]
+        self.assertEqual(self.boundary[0], self.proof.acquire("postgres", []))
+        self.assertEqual(self.boundary[0], self.proof.retained("postgres"))
+        with self.assertRaises(ValueError):
+            self.proof.acquire("postgres", [])
+        self.assertEqual(1, self.calls.count(("pull", tag)))
+        self.assertNotIn("postgres", self.record["entries"])
+        self.rows[tag][0] = "sha256:" + "e" * 64
+        with self.assertRaises(ValueError):
+            self.proof.retained("postgres")
+        self.proof.cleanup()
+        self.assertEqual("sha256:" + "e" * 64, self.rows[tag][0])
+        self.assertFalse(any("rm" in args for args in self.calls))
+
+    def test_failed_postgres_pull_does_not_adopt_a_cached_image(self):
+        tag = self.custody.POSTGRES
+        cached = "sha256:" + "d" * 64
+        self.rows[tag] = [cached, ""]
+        self.pull_failure = True
+        with self.assertRaisesRegex(RuntimeError, "Pull failed"):
+            self.proof.acquire("postgres", [])
+        with self.assertRaises(ValueError):
+            self.proof.acquire("postgres", [])
+        with self.assertRaises(ValueError):
+            self.proof.retained("postgres")
+        self.proof.cleanup()
+        self.assertEqual(1, self.calls.count(("pull", tag)))
+        self.assertFalse(self.record["entries"])
+        self.assertEqual(cached, self.rows[tag][0])
+        self.assertFalse(any("rm" in args for args in self.calls))
+
+    def test_existing_invocation_names_still_block_creation_and_removal(self):
+        for role, digest in (("image", self.boundary[0]), ("healthy", "a" * 64), ("healthy-db", "b" * 64)):
+            self.rows[self.proof.name(role)] = [digest, self.proof.folder.name]
+            with self.assertRaisesRegex(ValueError, "Preserve existing resource"):
+                self.proof.acquire(role, [])
+        self.proof.cleanup()
+        self.assertFalse(self.record["entries"])
+        self.assertEqual(3, len(self.rows))
+        self.assertTrue(all(args[1] == "inspect" for args in self.calls))
 
     def test_a_shared_postgres_image_never_grants_removal_rights(self):
         self.own("postgres", self.boundary[0])

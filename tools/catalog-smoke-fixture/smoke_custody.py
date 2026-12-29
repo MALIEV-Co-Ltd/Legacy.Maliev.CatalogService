@@ -122,7 +122,7 @@ class Proof:
     def retained(self, role):
         if role == "postgres":
             value = self.record["postgres"]
-            require(self.inspect(role) == value and identity("image", value), "Postgres image changed")
+            require(identity("image", value) and self.inspect(role) == value, "Postgres image changed")
             return value
         entry = self.record["entries"][role]
         value = entry["identity"]
@@ -178,6 +178,19 @@ class Proof:
         return current
 
     def acquire(self, role, args):
+        if role == "postgres":
+            # Refresh the shared tag even on a warm runner. Record one pull attempt
+            # outside the owned entries so cleanup can never remove this image.
+            require("postgres" not in self.record, "Repeated Postgres pull")
+            self.record["postgres"] = None
+            self.persist()
+            self.docker("pull", POSTGRES, timeout=90)
+            current = self.inspect(role)
+            require(current, "Missing Postgres image")
+            self.record["postgres"] = current
+            self.persist()
+            return current
+
         kind = KINDS[role]
         require(role not in self.record["entries"] and self.inspect(role) is None,
                 "Preserve existing resource")
@@ -185,14 +198,6 @@ class Proof:
         if role == "image":
             command = ["build", "--pull", "--progress=plain", *label, "--file", "Legacy.Maliev.CatalogService.Api/Dockerfile",
                        "--tag", self.name(role), "."]
-        elif role == "postgres":
-            # The upstream tag is shared. It never grants deletion rights.
-            self.docker("pull", POSTGRES, timeout=90)
-            current = self.inspect(role)
-            require(current, "Missing Postgres image")
-            self.record["postgres"] = current
-            self.persist()
-            return current
         elif kind == "network":
             command = ["network", "create", "--internal", *label, self.name(role)]
         else:
