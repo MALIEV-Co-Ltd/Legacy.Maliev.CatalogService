@@ -41,7 +41,7 @@ public sealed class ThaiAddressLookup
             (Kind: "subdistrict", Prefix: @"(?:ต\s*\.|ตำบล|แขวง|Tambon\s+|Subdistrict\s+)", Suffix: "(?:Tambon|Subdistrict)", Areas: rows.Select(x => x.Subdistrict))
         }.Select(level =>
         {
-            var names = level.Areas.Distinct().SelectMany(a => Aliases(a).Select(n => (Area: a, Name: n))).GroupBy(x => NameKey(x.Name), StringComparer.Ordinal).OrderByDescending(g => g.Key.Length).ToArray();
+            var names = ResolverAliases(level.Areas).GroupBy(x => NameKey(x.Name), StringComparer.Ordinal).OrderByDescending(g => g.Key.Length).ToArray();
             var alternatives = string.Join('|', names.Select(g => Regex.Escape(g.Key).Replace("\\ ", @"\s+", StringComparison.Ordinal)));
             return (level.Kind, Alternatives: alternatives,
                 Label: $@"(?<![\p{{L}}\p{{M}}])(?:{level.Prefix}\s*(?<{level.Kind}>{alternatives})|(?<{level.Kind}>{alternatives})\s+{level.Suffix})(?![\p{{L}}\p{{M}}])",
@@ -124,6 +124,21 @@ public sealed class ThaiAddressLookup
             yield return "กทม.";
             yield return "กทม";
         }
+    }
+
+    private static IEnumerable<(AdministrativeArea Area, string Name)> ResolverAliases(IEnumerable<AdministrativeArea> level)
+    {
+        var areas = level.Distinct().ToArray();
+        var pairs = areas.Select(a => (a.NameTh, a.NameEn)).ToHashSet();
+        foreach (var area in areas)
+            foreach (var alias in Aliases(area))
+            {
+                // A padded English name can join a known spelling only when the same
+                // Thai and unpadded English pair exists at this administrative level.
+                var name = alias == area.NameEn ? alias.Trim() : alias;
+                if (name == alias || pairs.Contains((area.NameTh, name)))
+                    yield return (area, name);
+            }
     }
 
     /// <summary>Extracts only confident spans and computes uniqueness over every matching combination.</summary>

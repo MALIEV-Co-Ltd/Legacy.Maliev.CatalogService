@@ -97,6 +97,16 @@ public sealed class ThaiAddressLookupTests
         Assert.Throws<InvalidDataException>(() => new ThaiAddressLookup("bad", [row, row]));
         Assert.Throws<InvalidDataException>(() => new ThaiAddressLookup("bad", [row with { District = row.District with { ParentCode = "70" } }]));
         Assert.Throws<InvalidDataException>(() => new ThaiAddressLookup("bad", [row with { Postcode = "x" }]));
+
+        // A similar Thai name cannot corroborate the padded English spelling.
+        var padded = row with { Subdistrict = row.Subdistrict with { NameTh = "บ้านฟ้า", NameEn = "Ban Fa " } };
+        var other = row with { Subdistrict = row.Subdistrict with { Code = "120611", NameTh = "บ้านฟา", NameEn = "Ban Fa" } };
+        var distinct = new ThaiAddressLookup("fixture", [padded, other]);
+        var constrained = distinct.Resolve(new() { Text = "Subdistrict Ban Fa 11120", Constraints = new() { SubdistrictCode = padded.Subdistrict.Code } });
+        Assert.Equal("conflict", constrained.Outcome);
+        Assert.Empty(constrained.Candidates);
+        Assert.Equal(padded, Assert.Single(distinct.Resolve(new() { Text = "ตำบลบ้านฟ้า" }).Candidates));
+        Assert.Equal(other, Assert.Single(distinct.Resolve(new() { Text = "ตำบลบ้านฟา" }).Candidates));
     }
 
     [Fact]
@@ -147,6 +157,30 @@ public sealed class ThaiAddressLookupTests
         Assert.Null(duplicate.UniqueFields.Subdistrict);
         Assert.Null(duplicate.UniqueFields.Postcode);
         Assert.Equal("36/1 อาคาร A ถนนคลองข่อย", duplicate.DetailText);
+
+        foreach (var (paddedCode, cleanCode) in new[] { ("104801", "120507"), ("380202", "140905"), ("841201", "802002") })
+        {
+            var padded = Assert.Single(lookup.Search(new() { SubdistrictCode = paddedCode }).Items);
+            var clean = Assert.Single(lookup.Search(new() { SubdistrictCode = cleanCode }).Items);
+            Assert.Equal(clean.Subdistrict.NameEn + " ", padded.Subdistrict.NameEn);
+            var name = clean.Subdistrict.NameEn;
+            foreach (var label in new[] { $"Subdistrict {name}", $"{name} Subdistrict", $"ตำบล{clean.Subdistrict.NameTh}" })
+            {
+                var result = lookup.Resolve(new() { Text = $"๓๖/๑ {label}" });
+                Assert.Equal("ambiguous", result.Outcome);
+                Assert.Equal(new[] { padded, clean }.OrderBy(row => row.Subdistrict.Code, StringComparer.Ordinal), result.Candidates);
+                Assert.Null(result.UniqueFields.Province);
+                Assert.Null(result.UniqueFields.Subdistrict);
+                Assert.Null(result.UniqueFields.Postcode);
+                Assert.Equal("๓๖/๑", result.DetailText);
+                Assert.Equal(new AddressSpan(5, label.Length, "subdistrict", label), Assert.Single(result.ExtractedSpans));
+
+                var selected = lookup.Resolve(new() { Text = label, Constraints = new() { ProvinceCode = padded.Province.Code } });
+                Assert.Equal("exact", selected.Outcome);
+                Assert.Equal(padded, Assert.Single(selected.Candidates));
+                Assert.Null(selected.UniqueFields.Postcode);
+            }
+        }
         var large = lookup.Resolve(new() { Text = "Province Bangkok" });
         Assert.True(large.HasMore);
         Assert.Equal("10", large.UniqueFields.Province?.Code);
@@ -228,6 +262,15 @@ public sealed class ThaiAddressLookupTests
         var missing = lookup.Resolve(new() { Text = "ต.คลองข่อย อ.ปากเกร็ด จ.นนทบุรี" });
         Assert.Equal("exact", missing.Outcome);
         Assert.Null(missing.UniqueFields.Postcode);
+
+        foreach (var text in new[] { "Subdistrict Sang", "Sang Subdistrict", "Subdistrict Sang 38000" })
+        {
+            var uncertain = lookup.Resolve(new() { Text = text });
+            Assert.Equal("conflict", uncertain.Outcome);
+            Assert.Empty(uncertain.Candidates);
+            Assert.Empty(uncertain.ExtractedSpans);
+            Assert.Equal(text, uncertain.DetailText);
+        }
 
         var narrowed = lookup.Resolve(new() { Text = "36/1 Ang Thong Subdistrict Ratchaburi" });
         Assert.Equal("exact", narrowed.Outcome);
