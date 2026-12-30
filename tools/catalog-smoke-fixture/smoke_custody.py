@@ -13,7 +13,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from catalog_owned_process import execute
 
-cancelled = False
+cancellations = 0
 LABEL = "com.maliev.catalog.startup"
 POSTGRES = "postgres:18.1-bookworm"
 CASES = ("healthy", "drift")
@@ -56,6 +56,7 @@ class Proof:
         self.record = record
         self.persist = persist
         self.deadline = None
+        self.prior_cancellations = 0
 
     def docker(self, *args, missing=False, timeout=20):
         if self.deadline is not None:
@@ -68,7 +69,7 @@ class Proof:
             code, output, diagnostic = execute(
                 ["docker", *args], timeout, receipt, discard=args[0] == "pull",
                 limit=8 * 1024 * 1024 if building else 65536,
-                cancelled=lambda: cancelled)
+                cancelled=lambda: cancellations != self.prior_cancellations)
         except Exception as failure:
             if building:
                 print(f"Catalog image build interrupted ({type(failure).__name__})", file=sys.stderr)
@@ -246,6 +247,9 @@ class Proof:
         self.deadline = time.monotonic() + 70
         errors = []
         for role in reversed(self.record["entries"]):
+            # A signal interrupts the current release. Give the next role its
+            # own checks within the same deadline, keeping the failed exit.
+            self.prior_cancellations = cancellations
             try:
                 self.release(role)
             except Exception:
@@ -331,8 +335,8 @@ def main(action, *args):
 
 def cancel(_number, _frame):
     # Leave process settlement and journal updates to the interrupted command.
-    global cancelled
-    cancelled = True
+    global cancellations
+    cancellations += 1
 
 
 if __name__ == "__main__":
@@ -340,7 +344,7 @@ if __name__ == "__main__":
         signal.signal(sig, cancel)
     try:
         main(*sys.argv[1:])
-        if cancelled:
+        if cancellations:
             sys.exit(1)
     except (Exception, KeyboardInterrupt) as failure:
         # Never expose a fixture process's environment, arguments or diagnostic payload.

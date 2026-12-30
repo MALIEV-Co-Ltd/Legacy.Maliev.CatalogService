@@ -179,6 +179,69 @@ elif args[0] == "run":
         self.assertFalse([a for a in calls if "rm" in a and a[0] != "image"])
         self.assert_owned_image_removed(calls)
 
+    def test_cleanup_signal_does_not_block_an_independent_owned_network(self):
+        for action in ("inspect", "rm"):
+            for final in (False, True):
+                with self.subTest(action=action, final=final), tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    client = root / "docker"
+                    client.write_text(f"#!{sys.executable}\n" + """
+from pathlib import Path
+import os, signal, sys
+root = Path(__file__).parent
+owner = "catalog-smoke-" + os.environ["CATALOG_PROOF_NONCE"]
+kind, action, *args = sys.argv[1:]
+if kind != "network":
+    raise ValueError("Unexpected command")
+(role, identity), = [(role, code * 64) for role, code in (("healthy", "a"), ("drift", "b"))
+                     if args[-1] in (owner + "-" + role, code * 64)]
+marker = root / role
+if role == "drift" and action == os.environ.get("INTERRUPT"):
+    # Signal only this test's dedicated cleanup manager.
+    parent = os.getppid()
+    if parent <= 1 or os.getsid(0) != parent:
+        raise ValueError("Unexpected parent")
+    signal.alarm(5)
+    os.kill(parent, signal.SIGTERM)
+    signal.pause()
+elif action == "create":
+    marker.touch(exist_ok=False)
+    print(identity)
+elif action == "inspect":
+    if not marker.exists():
+        print("Error response from daemon: No such network: " + args[-1], file=sys.stderr)
+        sys.exit(1)
+    print(identity, owner)
+elif action == "rm" and args == [identity]:
+    marker.unlink()
+else:
+    raise ValueError("Unexpected operation")
+""")
+                    client.chmod(0o700)
+                    env = {"PATH": temp, "RUNNER_TEMP": temp, "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1",
+                           "SOURCE_HEAD": "a" * 40, "DEFAULTS_REF": "a" * 40, "CONTRACTS_REF": "a" * 40}
+
+                    def manage(*args, check=True):
+                        return subprocess.run([sys.executable, "-I", "-B", str(TOOL / "smoke_custody.py"), *args],
+                                              env=env, capture_output=True, text=True, check=check, timeout=12,
+                                              start_new_session=True)
+
+                    nonce = env["CATALOG_PROOF_NONCE"] = manage("init").stdout.strip()
+                    manage("healthy")
+                    manage("drift")
+                    env["INTERRUPT"] = action
+                    result = manage("cleanup", *(["--final"] if final else []), check=False)
+                    self.assertEqual(1, result.returncode)
+                    record = json.loads((root / ("catalog-smoke-" + nonce) / "receipt.json").read_bytes())
+                    self.assertTrue(all(c["exitConfirmed"] for c in record["commands"]))
+                    self.assertEqual([["SIGTERM"]], [c["launcher"]["signals"] for c in record["commands"]
+                                                    if c["launcher"]["signals"]])
+                    self.assertEqual(action == "rm", record["entries"]["drift"].get("removing", False))
+                    self.assertTrue((root / "drift").exists())
+                    self.assertEqual(["drift"], record["unresolved"])
+                    self.assertFalse((root / "healthy").exists())
+                    self.assertTrue(record["entries"]["healthy"]["absent"])
+
 
 TOOL = ROOT / "tools/catalog-smoke-fixture"
 sys.path.insert(0, str(TOOL))
