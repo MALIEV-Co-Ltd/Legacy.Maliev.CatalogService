@@ -242,6 +242,152 @@ else:
                     self.assertFalse((root / "healthy").exists())
                     self.assertTrue(record["entries"]["healthy"]["absent"])
 
+    def test_launcher_exit_during_create_preserves_uncertainty_and_allows_final_recovery(self):
+        for mode in ("direct", "nested"):
+            with self.subTest(mode=mode):
+                self.check_launcher_exit(mode)
+
+    def check_launcher_exit(self, mode):
+        # The outer test process does not adopt children. Only the private monitor does.
+        monitor = """
+import ctypes, json, os, subprocess, sys, time
+from pathlib import Path
+if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0):
+    raise RuntimeError("Cannot adopt the test manager")
+root = Path(os.environ["RUNNER_TEMP"])
+command = [sys.executable, "-I", "-B", sys.argv[1]]
+launcher = os.fork()
+if not launcher:
+    child = [*command, "drift"]
+    if sys.argv[2] == "nested":
+        child = ["/bin/bash", "-e", "-c", 'net="$("$@")"', "pair", *child]
+    proc = subprocess.Popen(child, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    (root / "pid").write_text(str(proc.pid))
+    until = time.monotonic() + 5
+    while not (root / "drift").exists():
+        if time.monotonic() >= until:
+            os._exit(2)
+        time.sleep(0.01)
+    os._exit(37)
+status = os.waitstatus_to_exitcode(os.waitpid(launcher, 0)[1])
+manager = int((root / "pid").read_text())
+try:
+    final = subprocess.run([*command, "cleanup", "--final"], capture_output=True, timeout=10)
+finally:
+    (root / "release").touch()
+    outcome = os.waitstatus_to_exitcode(os.waitpid(manager, 0)[1])
+print(json.dumps([status, outcome, final.returncode]))
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            client = root / "docker"
+            client.write_text(f"#!{sys.executable}\n" + """
+import os, signal, sys, time
+from pathlib import Path
+root = Path(__file__).parent
+owner = "catalog-smoke-" + os.environ["CATALOG_PROOF_NONCE"]
+kind, operation, *args = sys.argv[1:]
+if kind != "network":
+    raise ValueError("Unexpected command")
+(role, identity), = [(r, c * 64) for r, c in (("healthy", "a"), ("drift", "b"))
+                     if args[-1] in (owner + "-" + r, c * 64)]
+marker = root / role
+if operation == "create":
+    if role == "drift":
+        # Keep the lock held through the start of the independent final pass.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.alarm(8)
+    marker.touch(exist_ok=False)
+    while role == "drift" and not (root / "release").exists():
+        time.sleep(0.01)
+    print(identity)
+elif operation == "inspect":
+    if not marker.exists():
+        print("Error response from daemon: No such network: " + args[-1], file=sys.stderr)
+        sys.exit(1)
+    print(identity, owner)
+elif operation == "rm" and args == [identity]:
+    marker.unlink()
+else:
+    raise ValueError("Unexpected command")
+""")
+            client.chmod(0o700)
+            env = {"PATH": temp, "RUNNER_TEMP": temp, "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1",
+                   "SOURCE_HEAD": "a" * 40, "DEFAULTS_REF": "b" * 40, "CONTRACTS_REF": "c" * 40}
+            program = str(TOOL / "smoke_custody.py")
+
+            def run(*args):
+                return subprocess.run([sys.executable, "-I", "-B", *args], env=env, check=True,
+                                      timeout=22, capture_output=True, text=True, start_new_session=True).stdout
+
+            nonce = env["CATALOG_PROOF_NONCE"] = run(program, "init").strip()
+            run(program, "healthy")
+            self.assertEqual([37, 1, 1], json.loads(run("-c", monitor, program, mode)))
+            record = json.loads((root / ("catalog-smoke-" + nonce) / "receipt.json").read_bytes())
+            self.assertTrue(all(c["exitConfirmed"] for c in record["commands"]))
+            interrupted, = [c["launcher"] for c in record["commands"] if c["launcher"]["signals"]]
+            self.assertEqual(["SIGTERM", "SIGKILL"], interrupted["signals"])
+            self.assertLess(interrupted["exit"], 0)
+            self.assertEqual({"settled": False}, record["entries"]["drift"])
+            self.assertEqual(["drift"], record["unresolved"])
+            self.assertTrue((root / "drift").exists())
+            self.assertTrue(record["entries"]["healthy"]["absent"])
+            self.assertFalse((root / "healthy").exists())
+
+    def test_final_lock_wait_cannot_restart_recovery_or_admit_a_late_waiter(self):
+        # Use a real held directory lock and a local clock in a private action process.
+        monitor = """
+import fcntl, os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import smoke_custody as custody
+lock = os.open(sys.argv[2], os.O_DIRECTORY)
+fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+class Clock:
+    now = 0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, delay):
+        self.now = int(sys.argv[3])
+        fcntl.flock(lock, fcntl.LOCK_UN)
+
+def inspect(command, timeout, receipt, **kwargs):
+    # The first inspection consumes all remaining recovery time.
+    receipt["exitConfirmed"] = True
+    custody.time.now = 70
+    return 1, b"", b"Error response from daemon: No such network: " + command[-1].encode()
+
+custody.time = Clock()
+custody.execute = inspect
+custody.main("cleanup", "--final")
+"""
+        for wait in (4, 6):
+            with self.subTest(wait=wait), tempfile.TemporaryDirectory() as temp:
+                env = {"PATH": temp, "RUNNER_TEMP": temp, "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1",
+                       "SOURCE_HEAD": "a" * 40, "DEFAULTS_REF": "b" * 40, "CONTRACTS_REF": "c" * 40}
+                command = [sys.executable, "-I", "-B"]
+                nonce = env["CATALOG_PROOF_NONCE"] = subprocess.check_output(
+                    [*command, TOOL / "smoke_custody.py", "init"], env=env, text=True, timeout=5).strip()
+                folder = Path(temp) / ("catalog-smoke-" + nonce)
+                receipt = folder / "receipt.json"
+                initial = json.loads(receipt.read_bytes())
+                initial["entries"]["healthy"] = {"identity": "a" * 64, "settled": True}
+                receipt.write_text(json.dumps(initial))
+                result = subprocess.run([*command, "-c", monitor, TOOL, folder, str(wait)],
+                                        env=env, capture_output=True, timeout=5)
+                self.assertEqual(1, result.returncode, result.stderr)
+                record = json.loads(receipt.read_bytes())
+                if wait == 4:
+                    self.assertEqual([{"exitConfirmed": True}], record["commands"])
+                    self.assertEqual(["healthy"], record["unresolved"])
+                else:
+                    self.assertIn(b"BlockingIOError", result.stderr)
+                    self.assertEqual(initial, record)
+                    self.assertTrue((folder / "private").is_dir())
+
 
 TOOL = ROOT / "tools/catalog-smoke-fixture"
 sys.path.insert(0, str(TOOL))

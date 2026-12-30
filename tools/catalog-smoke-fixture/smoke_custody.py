@@ -50,13 +50,28 @@ def save(path, value):
     os.replace(pending, path)
 
 
+def launcher_chain():
+    # In the paired startup script an inner Bash can outlive the workflow shell.
+    # Observe only our direct parent's link to its caller, never a process group.
+    parent = os.getppid()
+    fields = Path(f"/proc/{parent}/stat").read_bytes().rsplit(b") ", 1)[1].split()
+    return parent, int(fields[1])
+
+
 class Proof:
-    def __init__(self, folder, record, persist):
+    def __init__(self, folder, record, persist, *, launcher=None):
         self.folder = folder
         self.record = record
         self.persist = persist
+        self.launcher = launcher
         self.deadline = None
         self.prior_cancellations = 0
+
+    def cancelled(self):
+        # Only acquisition and startup depend on their original parent. Cleanup
+        # remains responsible for every independent role after an interruption.
+        return (cancellations != self.prior_cancellations or
+                (self.launcher is not None and launcher_chain() != self.launcher))
 
     def docker(self, *args, missing=False, timeout=20):
         if self.deadline is not None:
@@ -69,7 +84,7 @@ class Proof:
             code, output, diagnostic = execute(
                 ["docker", *args], timeout, receipt, discard=args[0] == "pull",
                 limit=8 * 1024 * 1024 if building else 65536,
-                cancelled=lambda: cancellations != self.prior_cancellations)
+                cancelled=self.cancelled)
         except Exception as failure:
             if building:
                 print(f"Catalog image build interrupted ({type(failure).__name__})", file=sys.stderr)
@@ -243,8 +258,8 @@ class Proof:
         entry["absent"] = True
         self.persist()
 
-    def cleanup(self, *, final=False):
-        self.deadline = time.monotonic() + 70
+    def cleanup(self, *, final=False, started=None):
+        self.deadline = (time.monotonic() if started is None else started) + 70
         errors = []
         for role in reversed(self.record["entries"]):
             # A signal interrupts the current release. Give the next role its
@@ -278,6 +293,7 @@ class Proof:
 
 
 def main(action, *args):
+    launcher = None if action in ("init", "cleanup") else launcher_chain()
     os.umask(0o077)
     keys = ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "SOURCE_HEAD", "DEFAULTS_REF", "CONTRACTS_REF")
     invocation = {k: os.environ[k] for k in keys}
@@ -306,18 +322,32 @@ def main(action, *args):
     require(not path.is_symlink() and folder.stat().st_mode & 0o077 == 0, "Invalid proof ownership")
     lock = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
     # This dedicated action process retains the lock until exit.
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    # The one final pass can race an orphan settling its current child.
+    # Allow one cancellation poll and the supervisor's four-second settlement.
+    # Never read the journal until the kernel grants the exclusive lock.
+    started = time.monotonic() if action == "cleanup" and args == ("--final",) else None
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if started is None or (left := started + 5 - time.monotonic()) <= 0:
+                raise
+            time.sleep(min(0.05, left))
+    # A descheduled waiter can wake after the cutoff, even if the lock is now free.
+    if started is not None and time.monotonic() >= started + 5:
+        raise BlockingIOError("Final recovery lock timeout")
     record = json.loads(path.read_bytes())
     require(record["nonce"] == nonce and record["invocation"] == invocation
             and record["folder"] == directory_id(folder), "Receipt identity mismatch")
     for key in (("client", "buildx") if action == "cleanup" else record["directories"]):
         require(directory_id(folder / key) == record["directories"][key], "Working directory changed")
     os.environ.update(DOCKER_CONFIG=str(folder / "client"), BUILDX_CONFIG=str(folder / "buildx"))
-    proof = Proof(folder, record, lambda: save(path, record))
+    proof = Proof(folder, record, lambda: save(path, record), launcher=launcher)
     if action == "cleanup":
         require(args in ((), ("--final",)), "Unknown cleanup scope")
         try:
-            proof.cleanup(final=bool(args))
+            proof.cleanup(final=bool(args), started=started)
         finally:
             print("Catalog startup cleanup", json.dumps({"owner": folder.name, "source": invocation["SOURCE_HEAD"],
                               "final": bool(args),
