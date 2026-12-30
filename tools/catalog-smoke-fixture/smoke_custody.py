@@ -7,6 +7,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import sys
 import time
 
@@ -58,6 +59,30 @@ def launcher_chain():
     return parent, int(fields[1])
 
 
+def caller_start(pid):
+    fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
+    require(fields[0] not in (b"Z", b"X", b"x"), "Workflow launcher exited")
+    return int(fields[19])
+
+
+def init_caller():
+    # The workflow captures init in a command substitution. Bash may keep
+    # one intermediate shell sharing our pipe writer until init returns.
+    parent, caller = launcher_chain()
+    output = os.fstat(1)
+    # A namespace's PID 1 has no caller to select, even with piped output.
+    if (caller > 0 and stat.S_ISFIFO(output.st_mode) and
+            os.path.samestat(output, os.stat(f"/proc/{parent}/fd/1"))):
+        parent = caller
+    return [parent, caller_start(parent)]
+
+
+def caller_alive(record):
+    pid, start = record["caller"]
+    require(type(pid) is int and pid > 0 and type(start) is int, "Invalid workflow launcher")
+    return caller_start(pid) == start
+
+
 class Proof:
     def __init__(self, folder, record, persist, *, launcher=None):
         self.folder = folder
@@ -71,7 +96,8 @@ class Proof:
         # Only acquisition and startup depend on their original parent. Cleanup
         # remains responsible for every independent role after an interruption.
         return (cancellations != self.prior_cancellations or
-                (self.launcher is not None and launcher_chain() != self.launcher))
+                (self.launcher is not None and
+                 (launcher_chain() != self.launcher or not caller_alive(self.record))))
 
     def docker(self, *args, missing=False, timeout=20):
         if self.deadline is not None:
@@ -308,6 +334,7 @@ def main(action, *args):
         require(not os.environ.get(key), "External Docker context refused")
     path = folder / "receipt.json"
     if action == "init":
+        caller = init_caller()
         folder.mkdir(mode=0o700)
         directories = {}
         for key in ("fixture", "private", "client", "buildx"):
@@ -315,7 +342,7 @@ def main(action, *args):
             directory.mkdir(mode=0o700)
             directories[key] = directory_id(directory)
         save(path, {"nonce": nonce, "invocation": invocation, "folder": directory_id(folder),
-                    "directories": directories, "entries": {}, "commands": [],
+                    "directories": directories, "caller": caller, "entries": {}, "commands": [],
                     "scope": "local startup resources only"})
         print(nonce)
         return
@@ -340,6 +367,8 @@ def main(action, *args):
     record = json.loads(path.read_bytes())
     require(record["nonce"] == nonce and record["invocation"] == invocation
             and record["folder"] == directory_id(folder), "Receipt identity mismatch")
+    if launcher is not None:
+        require(caller_alive(record), "Workflow launcher changed")
     for key in (("client", "buildx") if action == "cleanup" else record["directories"]):
         require(directory_id(folder / key) == record["directories"][key], "Working directory changed")
     os.environ.update(DOCKER_CONFIG=str(folder / "client"), BUILDX_CONFIG=str(folder / "buildx"))

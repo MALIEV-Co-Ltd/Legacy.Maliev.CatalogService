@@ -242,6 +242,62 @@ else:
                     self.assertFalse((root / "healthy").exists())
                     self.assertTrue(record["entries"]["healthy"]["absent"])
 
+    def test_finished_workflow_refuses_the_next_pull_but_allows_final_cleanup(self):
+        manage, = [line for line in startup_script().splitlines() if line.startswith("manage()")]
+        for substitution in ("$(manage init)", "$(manage init; :)"):
+            with self.subTest(substitution=substitution), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / "python3").symlink_to(sys.executable)
+                client = root / "docker"
+                client.write_text(f"#!{sys.executable}\n" + """
+from pathlib import Path
+import os, sys
+root = Path(__file__).parent
+marker = root / "healthy"
+owner = "catalog-smoke-" + os.environ["CATALOG_PROOF_NONCE"]
+kind, operation, *args = sys.argv[1:]
+identity = "a" * 64
+if kind == "pull":
+    (root / "pulled").touch()
+    sys.exit(17)
+if kind != "network" or args[-1] not in (owner + "-healthy", identity):
+    raise ValueError("Unexpected operation")
+if operation == "create":
+    marker.touch(exist_ok=False)
+    print(identity)
+elif operation == "inspect":
+    if not marker.exists():
+        print("Error response from daemon: No such network: " + args[-1], file=sys.stderr)
+        sys.exit(1)
+    print(identity, owner)
+elif operation == "rm" and args == [identity]:
+    marker.unlink()
+else:
+    raise ValueError("Unexpected operation")
+""")
+                client.chmod(0o700)
+                env = {"PATH": temp, "RUNNER_TEMP": temp, "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1",
+                       "SOURCE_HEAD": "a" * 40, "DEFAULTS_REF": "b" * 40, "CONTRACTS_REF": "c" * 40}
+
+                def run(script, *, check=True):
+                    return subprocess.run(["/bin/bash", "-e", "-c", manage + "\n" + script],
+                                          cwd=ROOT, env=env, capture_output=True, text=True, check=check, timeout=12)
+
+                # A trailing builtin keeps the substitution shell alive until init returns.
+                setup = f'CATALOG_PROOF_NONCE="{substitution}"\nexport CATALOG_PROOF_NONCE\n'
+                nonce = env["CATALOG_PROOF_NONCE"] = run(
+                    setup + 'net="$(manage healthy)"\nprintf %s "$CATALOG_PROOF_NONCE"').stdout
+                receipt = root / ("catalog-smoke-" + nonce) / "receipt.json"
+                before = receipt.read_bytes()
+                self.assertTrue((root / "healthy").exists())
+                late = run('pg_image="$(manage postgres)"', check=False)
+                self.assertNotEqual(0, late.returncode)
+                self.assertFalse((root / "pulled").exists())
+                self.assertEqual(before, receipt.read_bytes())
+                run("manage cleanup --final")
+                self.assertFalse((root / "healthy").exists())
+                self.assertEqual([], json.loads(receipt.read_bytes())["unresolved"])
+
     def test_launcher_exit_during_create_preserves_uncertainty_and_allows_final_recovery(self):
         for mode in ("direct", "nested"):
             with self.subTest(mode=mode):
