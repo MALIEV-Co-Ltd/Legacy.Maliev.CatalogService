@@ -22,8 +22,10 @@ HEALTH_ALIAS_METHODS = (
 HEALTH_ALIAS_CLASS = "Legacy.Maliev.CatalogService.Tests.Controllers.LegacyCatalogHealthHttpTests"
 
 
-def verify_native(root, full=False, manifest_override=None, aliases=False, *, historical_full=False):
-    if historical_full and (not full or manifest_override is None):
+def verify_native(root, full=False, manifest_override=None, aliases=False, *, historical_full=False, historical_metrics=False):
+    if historical_full and historical_metrics:
+        raise SystemExit('Choose only one historical roster')
+    if (historical_full or historical_metrics) and (not full or manifest_override is None):
         raise SystemExit('Historical full evidence requires its original manifest')
     manifest = manifest_override if manifest_override is not None else json.loads((Path(__file__).parent / 'country-health-diagnostic-expected.json').read_text())
     if sum(manifest['methods'].values()) != 20 or manifest['forecast'] != 20:
@@ -76,13 +78,16 @@ def verify_native(root, full=False, manifest_override=None, aliases=False, *, hi
     report = bounded_bytes(reports[0], 32 * 1024 * 1024)
     roster_digest = None
     if full and not historical_full:
-        # The CLI's full run always requires the original identities and the #140 test.
+        # Only retained receipts select an older roster. The CLI always requires the new cases.
         # Read one snapshot for the roster, diagnostic checks and final proof digest.
-        spec = importlib.util.spec_from_file_location('catalog_metrics_roster', Path(__file__).with_name('catalog_metrics_roster.py'))
+        module = 'catalog_metrics_roster' if historical_metrics else 'catalog_page_roster'
+        spec = importlib.util.spec_from_file_location(module, Path(__file__).with_name(module + '.py'))
         roster = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(roster)
         roster_digest = roster.verify_successor(report)
         expected['.'.join(roster.METRICS[2:])] = 1
+        if not historical_metrics:
+            expected.update(collections.Counter('.'.join(case[2:]) for case in roster.PAGE_CASES))
         total = roster.FULL_COUNT
     doc = xml(report)
     if doc.tag != '{' + ns['t'] + '}TestRun':
