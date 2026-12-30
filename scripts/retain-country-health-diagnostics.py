@@ -43,6 +43,12 @@ METRICS_SOURCES = [
     'scripts/test-catalog-metrics-roster.py',
 ]
 API_PROJECT = 'Legacy.Maliev.CatalogService.Api/Legacy.Maliev.CatalogService.Api.csproj'
+PAGE_SOURCES = [
+    'Legacy.Maliev.CatalogService.Tests/Integration/MaterialPageOffsetHttpTests.cs',
+    'scripts/catalog_page_roster.py',
+    'scripts/test-catalog-page-roster.py',
+]
+APPLICATION_TESTS = 'Legacy.Maliev.CatalogService.Tests/Application/CatalogApplicationServiceTests.cs'
 
 
 def require(message, condition):
@@ -140,7 +146,7 @@ def evidence(root, head):
     spec.loader.exec_module(gate)
     full = proof['actualPassed'] != manifest['forecast']
     sources = SOURCES
-    historical_full = False
+    historical_full = historical_metrics = False
     if full:
         # Choose the full roster from immutable source, never from the claimed pass count.
         present = set(git('ls-tree', '--name-only', head, '--', *METRICS_SOURCES).decode().splitlines())
@@ -148,8 +154,14 @@ def evidence(root, head):
         if present:
             require('Reject incomplete metrics source inventory', present == set(METRICS_SOURCES))
             sources = SOURCES + METRICS_SOURCES + [API_PROJECT]
+        pages = set(git('ls-tree', '--name-only', head, '--', *PAGE_SOURCES).decode().splitlines())
+        if pages:
+            require('Reject incomplete page source inventory', present and pages == set(PAGE_SOURCES))
+            sources += PAGE_SOURCES + [APPLICATION_TESTS]
+        elif present:
+            historical_metrics = True
     require('Recheck original native evidence rather than trusting proof claims', gate.verify_native(
-        root, full, manifest, historical_full=historical_full) == proof)
+        root, full, manifest, historical_full=historical_full, historical_metrics=historical_metrics) == proof)
     wires, gaps = [], []
     for name in sorted(names):
         data = bounded(folder / name, 16 * 1024)

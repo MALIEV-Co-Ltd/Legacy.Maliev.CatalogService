@@ -82,6 +82,36 @@ public sealed class CatalogApplicationServiceTests
         Assert.Equal("316", page.Items[0].MaterialNumber);
     }
 
+    [Theory]
+    [InlineData(2, int.MaxValue - 1, 1)]
+    [InlineData(2, int.MaxValue, 1)]
+    [InlineData(1_073_741_825, 2, 2)]
+    [InlineData(1_073_741_825, 4, 1)]
+    [InlineData(1_431_655_767, 3, 1)]
+    [InlineData(int.MaxValue, int.MaxValue, 1)]
+    public async Task GetMaterialsAsync_DistantPage_PreservesFilteredTotalsWithoutRepeatingMaterials(
+        int index, int size, int expectedTotalPages)
+    {
+        var repository = new Mock<ICatalogRepository>();
+        repository.Setup(value => value.ListMaterialsAsync(It.IsAny<CancellationToken>())).ReturnsAsync(
+        [
+            new Material { Id = 1, Name = "Steel 1" },
+            new Material { Id = 2, Name = "Steel 2" },
+            new Material { Id = 3, Name = "Steel 3" },
+            new Material { Id = 4, Name = "Copper" },
+        ]);
+        var service = new CatalogApplicationService(repository.Object, TimeProvider.System);
+
+        var page = await service.GetMaterialsAsync(null, "steel", index, size, CancellationToken.None);
+
+        Assert.Empty(page.Items);
+        Assert.Equal(index, page.PageIndex);
+        Assert.Equal(3, page.TotalRecords);
+        Assert.Equal(expectedTotalPages, page.TotalPages);
+        Assert.True(page.HasPreviousPage);
+        Assert.False(page.HasNextPage);
+    }
+
     [Fact]
     public async Task GetMaterialsAsync_CyclicEfGraph_UsesRepositoryProjectionRatherThanStaleCache()
     {
