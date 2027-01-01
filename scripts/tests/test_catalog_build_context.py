@@ -115,15 +115,18 @@ signal.pause()
         self.assertEqual(["SIGTERM"], row["launcher"]["signals"])
         self.assertLess(row["launcher"]["exit"], 0)
 
-    def test_context_export_keeps_the_real_build_arguments_and_refuses_replacement(self):
+    def build_arguments(self):
         folder = self.root / "TestResults/catalog-context" / ("b" * 32)
         source = folder / "input"
         source.mkdir(parents=True)
         (source / "Dockerfile").write_bytes(b"FROM scratch\nCOPY . /context/\n")
         for directory in (source, self.root):
             (directory / ".dockerignore").write_bytes(b"**/obj\n")
-        args = ["build", "--network=none", "--no-cache", "--progress=quiet", "--output",
+        return ["build", "--network=none", "--no-cache", "--progress=quiet", "--output",
                 f"type=local,dest={folder / 'output'}", "--file", str(source / "Dockerfile"), str(source)]
+
+    def test_context_export_keeps_the_real_build_arguments_and_refuses_replacement(self):
+        args = self.build_arguments()
         process = self.run_fixture("import json; print(json.dumps(sys.argv[1:]))", *args)
         self.assertEqual(0, process.returncode)
         self.assertEqual(args, json.loads(process.stdout))
@@ -134,6 +137,94 @@ signal.pause()
         self.assertNotEqual(0, retry.returncode)
         self.assertEqual(original, self.proof.read_bytes())
         self.assertEqual("", retry.stdout)
+
+    def build_with_client_state(self, finish):
+        client = self.root / "docker config"
+        ambient = client / "buildx"
+        ambient.mkdir(parents=True)
+        (ambient / "current").write_text("existing builder")
+        process = self.run_fixture("""
+import json
+from pathlib import Path
+client = Path(os.environ["DOCKER_CONFIG"])
+state = Path(os.environ.get("BUILDX_CONFIG") or client / "buildx")
+Path(sys.argv[0]).with_suffix(".state").write_text(json.dumps([
+    str(client), str(state), state.stat().st_mode & 0o777, os.listdir(state)
+]))
+(state / "activity").mkdir()
+(state / "activity" / "job").write_text("synthetic activity")
+(state / "current").write_text("synthetic builder")
+""" + finish, *self.build_arguments(), DOCKER_CONFIG=str(client))
+        configured, location, mode, initial = json.loads(self.cli.with_suffix(".state").read_text())
+        self.assertEqual(str(client), configured)
+        self.assertEqual("existing builder", (ambient / "current").read_text())
+        self.assertEqual(["current"], os.listdir(ambient))
+        state = Path(location)
+        self.assertEqual(self.root / "TestResults", state.parent)
+        self.assertEqual(0o700, mode)
+        self.assertEqual([], initial)
+        row = json.loads(self.proof.read_text())
+        self.assertEqual("build", row["operation"])
+        self.assertTrue(row["exitConfirmed"])
+        self.assertEqual(process.returncode == 0, row["success"])
+        return process, state, row["launcher"]
+
+    def test_export_cleans_private_buildx_state(self):
+        process, state, _ = self.build_with_client_state("""
+(state / "link").symlink_to(client, target_is_directory=True)
+print("exported")
+""")
+        self.assertEqual(0, process.returncode)
+        self.assertEqual("exported\n", process.stdout)
+        self.assertFalse(os.path.lexists(state))
+
+    def test_export_failure_cleans_private_buildx_state(self):
+        process, state, launcher = self.build_with_client_state("raise SystemExit(31)")
+        self.assertNotEqual(0, process.returncode)
+        self.assertEqual(31, launcher["exit"])
+        self.assertFalse(os.path.lexists(state))
+
+    def test_interrupted_export_settles_before_cleaning_private_buildx_state(self):
+        process, state, launcher = self.build_with_client_state("""
+def stopping(*_):
+    sys.exit(41 if (state / "activity" / "job").is_file() else 42)
+signal.signal(signal.SIGTERM, stopping)
+signal.alarm(5)
+os.kill(os.getppid(), signal.SIGTERM)
+signal.pause()
+""")
+        self.assertNotEqual(0, process.returncode)
+        self.assertEqual(["SIGTERM"], launcher["signals"])
+        self.assertEqual(41, launcher["exit"])
+        self.assertFalse(os.path.lexists(state))
+
+    def test_export_refuses_to_clean_a_replacement_buildx_directory(self):
+        process, state, launcher = self.build_with_client_state("""
+state.rename(state.with_suffix(".moved"))
+state.mkdir(mode=0o700)
+(state / "current").write_text("another job")
+print("unverified")
+""")
+        self.assertNotEqual(0, process.returncode)
+        self.assertEqual(0, launcher["exit"])
+        self.assertEqual("", process.stdout)
+        self.assertEqual("another job", (state / "current").read_text())
+        self.assertEqual("synthetic builder", (state.with_suffix(".moved") / "current").read_text())
+
+    def test_export_refuses_a_replacement_buildx_symlink(self):
+        process, state, _ = self.build_with_client_state("""
+state.rename(state.with_suffix(".moved"))
+state.symlink_to(state.with_suffix(".moved"), target_is_directory=True)
+""")
+        self.assertNotEqual(0, process.returncode)
+        self.assertTrue(state.is_symlink())
+        self.assertEqual("synthetic builder", (state / "current").read_text())
+
+    def test_export_refuses_caller_buildx_config_before_launch(self):
+        result = self.run_fixture("print('unexpected')", *self.build_arguments(), BUILDX_CONFIG=str(self.root))
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual("", result.stdout)
+        self.assertNotIn("launcher", json.loads(self.proof.read_text()))
 
     def test_external_builder_is_refused_before_command(self):
         result = self.run_fixture("print('unexpected')", "context", "show", BUILDX_BUILDER="foreign")
