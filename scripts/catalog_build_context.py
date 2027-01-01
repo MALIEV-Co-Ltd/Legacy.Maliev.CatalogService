@@ -1,10 +1,13 @@
 """Single-purpose Linux process boundary for Catalog's real Docker context check."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -31,6 +34,56 @@ def operation(arguments):
                 and (source / ".dockerignore").read_bytes() == (ROOT / ".dockerignore").read_bytes()):
             return "build"
     raise ValueError("Unexpected context operation")
+
+
+def remove_buildx_state(state, fd):
+    def check_directory():
+        if not os.path.samestat(os.fstat(fd), state.lstat()):
+            raise RuntimeError("Buildx directory changed")
+
+    # Use the held directory for every entry. Never follow a replacement.
+    check_directory()
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.name, dir_fd=fd)
+            else:
+                os.unlink(entry.name, dir_fd=fd)
+    check_directory()
+    state.rmdir()
+    try:
+        state.lstat()
+    except FileNotFoundError:
+        return
+    raise RuntimeError("Buildx directory still present")
+
+
+@contextmanager
+def buildx_state(receipt):
+    """Keep Buildx client files out of the ambient Docker config. No daemon cache is managed here."""
+    if receipt["operation"] != "build":
+        yield
+        return
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise RuntimeError("Descriptor-based cleanup unavailable")
+
+    # A sibling, outside both the COPY input and the test's recursive cleanup.
+    state = Path(tempfile.mkdtemp(prefix="catalog-buildx-", dir=ROOT / "TestResults"))
+    fd = os.open(state, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        original = os.fstat(fd)
+        if original.st_uid != os.geteuid() or original.st_mode & 0o077 or os.listdir(fd):
+            raise RuntimeError("Unexpected Buildx directory")
+        os.environ["BUILDX_CONFIG"] = str(state)
+        try:
+            yield
+        finally:
+            del os.environ["BUILDX_CONFIG"]
+            if "launcher" in receipt and not receipt["exitConfirmed"]:
+                raise RuntimeError("Unsettled Buildx command")
+            remove_buildx_state(state, fd)
+    finally:
+        os.close(fd)
 
 
 def supervise(parent, nonce, *arguments):
@@ -67,9 +120,10 @@ def supervise(parent, nonce, *arguments):
                                                                  "unix:///var/run/docker.sock")):
                 raise ValueError("External or non-BuildKit context refused")
             os.environ["DOCKER_BUILDKIT"] = "1"
-            # Reserve four seconds for pidfd cleanup inside the existing 60-second limit.
-            status, stdout, _ = execute(["docker", *arguments], 53, receipt,
-                                         limit=16384, cancelled=cancelled)
+            with buildx_state(receipt):
+                # Reserve four seconds for pidfd cleanup inside the existing 60-second limit.
+                status, stdout, _ = execute(["docker", *arguments], 53, receipt,
+                                             limit=16384, cancelled=cancelled)
             if status or cancelled():
                 raise RuntimeError("Context command failed")
             receipt["success"] = True
